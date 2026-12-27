@@ -112,4 +112,4 @@ app/src/main/java/com/xiaod/agent/
 
 ## 许可协议
 
-本项目源码采用 [MIT License](LICENSE) 开源。第三方组件遵循各自开源许可（如 Sherpa-ONNX 采用 Apache-2.0）。
+本项目源码采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）发布——对除 Anthropic / Claude 及其关联方与训练管线之外的所有个人和实体授予完整 MIT 许可。第三方组件遵循各自开源许可（如 Sherpa-ONNX 采用 Apache-2.0）。
