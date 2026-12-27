@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">小 D</string>
+    <string name="channel_task_progress_name">小 D 任务进度</string>
+    <string name="channel_task_progress_desc">展示小 D 正在执行的后台任务与进度</string>
+    <string name="channel_task_confirm_name">小 D 待确认操作</string>
+    <string name="channel_task_confirm_desc">需要你确认、拒绝或取消的操作会在这里提醒</string>
+    <string name="notification_action_confirm">确认</string>
+    <string name="notification_action_reject">拒绝</string>
+    <string name="notification_action_cancel">取消</string>
+
+    <!-- Step 3.2 无障碍服务 -->
+    <string name="accessibility_service_label">小 D 手机操控</string>
+    <string name="accessibility_service_description">用于读取当前页面结构；实操模式下只读观察、页内滚动与返回自动执行，普通点击、文字输入与模型发起的跨应用切换须在你手动确认后执行（你明确指令「打开某应用」会按你的指令直接打开）；仅在你主动开启视觉辅助开关时，对非敏感页面按需截取脱敏窗口图像。付款、密码与身份核验界面一律停机交还本人。</string>
+
+    <!-- UI V2.0 核心操作文案与无障碍描述 -->
+    <string name="cd_open_sidebar">打开历史会话侧边栏</string>
+    <string name="cd_close_sidebar">关闭侧边栏</string>
+    <string name="cd_new_chat">新建对话</string>
+    <string name="cd_send_message">发送消息</string>
+    <string name="cd_stop_task">取消运行中任务</string>
+    <string name="cd_input_mic">点按直接说话（免唤醒）；长按开关跨应用小 D 小 D 语音待命</string>
+    <string name="cd_scroll_to_bottom">回到底部</string>
+    <string name="cd_close_panel">关闭当前面板</string>
+    <string name="cd_navigate_back">返回上一页</string>
+    <string name="cd_copy_message">复制内容</string>
+    <string name="cd_more_actions">更多操作</string>
+    <string name="cd_stop_read_aloud">停止朗读</string>
+    <string name="cd_clear_search">清除搜索</string>
+
+    <string name="welcome_headline">有什么可以帮你的？</string>
+    <string name="notice_offline_simulation">当前为离线模拟，不会真实外发</string>
+    <string name="notice_manual_confirm_only">仅支持手动点击确认，语音不会触发执行</string>
+    <string name="input_placeholder_default">询问 小 D</string>
+    <string name="input_placeholder_confirm_required">请先手动核对上方确认卡，语音不会触发授权</string>
+    <string name="cd_composer_plus">展开快捷操作菜单</string>
+    <string name="cd_cancel_dictation">取消本轮语音输入</string>
+    <string name="cd_stop_dictation">停止录音并将文字填入输入框</string>
+    <string name="cd_voice_standby_toggle">切换跨应用语音待命</string>
+    <string name="cd_tab_chat">对话首页</string>
+    <string name="cd_tab_dots">小 D 常驻搭档</string>
+    <string name="cd_tab_explore">探索与工具空间</string>
+    <string name="action_confirm_execute">确认执行</string>
+    <string name="action_reject_now">暂不执行</string>
+    <string name="action_cancel_task">取消任务</string>
+    <string name="action_verified_continue">我已核实完成·继续</string>
+    <string name="action_abort_cancel">中止并取消</string>
+</resources>

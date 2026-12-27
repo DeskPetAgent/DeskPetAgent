@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#FFFFFF</color>
+    <!-- 必须与 Compose 调色板 background 一致，否则冷启动窗口背景与界面主题色不同会闪一下 -->
+    <color name="xiaod_background_light">#FCFCFC</color>
+    <color name="xiaod_background_dark">#000000</color>
+</resources>

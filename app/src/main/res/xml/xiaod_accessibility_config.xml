@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  小 D 无障碍服务配置（最小必要能力）。
+
+  启用 flagIncludeNotImportantViews 以防微信 / 东方财富 / Compose / Flutter 等自定义按钮
+  将「发送」「确认支付」子 TextView 标记为 importantForAccessibility=no 导致漏采；
+  同步在 AccessibilityTreeCompressor 中透明裁剪空纯布局包装容器并设 MAX_NODES=200，
+  兼顾风险子标签全量聚合覆盖与树体积可控。
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:notificationTimeout="100"
+    android:description="@string/accessibility_service_description"
+    tools:ignore="UnusedAttribute" />

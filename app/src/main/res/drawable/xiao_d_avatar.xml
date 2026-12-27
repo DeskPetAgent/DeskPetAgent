@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <!-- Pure monoline Xiao-D companion emblem for dark Xiaomi Super Island & focus notification logo -->
+    <path
+        android:pathData="M28.6,6.8 C29.8,6.8 30.6,8.0 30.0,9.8 C29.0,12.2 30.4,14.8 32.8,17.8 C35.6,21.2 37.2,24.6 37.2,28.2 C37.2,36.0 31.4,41.6 23.6,41.6 C15.8,41.6 10.4,36.0 10.4,28.2 C10.4,19.6 18.0,11.2 26.4,7.4 C27.2,7.0 28.0,6.8 28.6,6.8 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2" />
+    <path
+        android:pathData="M19.4,26.0 V30.2 M27.8,26.0 V30.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+</vector>

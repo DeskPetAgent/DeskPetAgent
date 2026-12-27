@@ -1,0 +1,7 @@
+x iǎo D x iǎo D :1.5 #0.18 @小D小D
+x iǎo d ì x iǎo d ì :1.5 #0.18 @小D小D
+x iǎo d ī x iǎo d ī :1.2 #0.20 @小D小D
+x iǎo d í x iǎo d í :1.2 #0.20 @小D小D
+x iǎo d ǐ x iǎo d ǐ :1.2 #0.20 @小D小D
+x iǎo D x iǎo d ì :1.2 #0.22 @小D小D
+x iǎo d ì x iǎo D :1.2 #0.22 @小D小D
