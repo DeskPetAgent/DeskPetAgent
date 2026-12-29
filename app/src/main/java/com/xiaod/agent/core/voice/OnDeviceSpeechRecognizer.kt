@@ -155,7 +155,7 @@ class OnDeviceSpeechRecognizer(
         return try {
             SpeechRecognizer.createOnDeviceSpeechRecognizer(context).also { engine ->
                 recognizer = engine
-                engine.setRecognitionListener(listener)
+                engine.setRecognitionListener(listenerFor(engine))
             }
         } catch (e: Exception) {
             null
@@ -191,21 +191,24 @@ class OnDeviceSpeechRecognizer(
             putExtra("android.speech.extra.ORIGIN", "xiaod_voice_standby")
         }
 
-    private val listener = object : RecognitionListener {
+    // cancel/destroy 后系统仍可能交付旧回调。仅检查 active 会把它当成下一轮的指令。
+    private fun listenerFor(owner: SpeechRecognizer) = object : RecognitionListener {
+        private fun isCurrent() = active && recognizer === owner
+
         override fun onReadyForSpeech(params: android.os.Bundle?) {
-            if (!active) return
+            if (!isCurrent()) return
             onEvent(VoiceSpeechEvent.Ready)
         }
 
         override fun onBeginningOfSpeech() = Unit
         override fun onRmsChanged(rmsdB: Float) {
-            if (active) onAudioLevel(VoiceWaveformBuffer.normalizeRmsDb(rmsdB))
+            if (isCurrent()) onAudioLevel(VoiceWaveformBuffer.normalizeRmsDb(rmsdB))
         }
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEndOfSpeech() = Unit
 
         override fun onError(error: Int) {
-            if (!active) return
+            if (!isCurrent()) return
             active = false
             onEvent(
                 VoiceSpeechEvent.Error(
@@ -216,14 +219,14 @@ class OnDeviceSpeechRecognizer(
         }
 
         override fun onResults(results: android.os.Bundle?) {
-            if (!active) return
+            if (!isCurrent()) return
             active = false
             val text = firstResult(results)
             onEvent(VoiceSpeechEvent.Final(text))
         }
 
         override fun onPartialResults(partialResults: android.os.Bundle?) {
-            if (!active) return
+            if (!isCurrent()) return
             val text = firstResult(partialResults)
             if (text.isNotBlank()) onEvent(VoiceSpeechEvent.Partial(text))
         }

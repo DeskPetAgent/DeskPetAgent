@@ -1,5 +1,6 @@
 package com.xiaod.agent.service
 
+import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -8,14 +9,20 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.content.ContextCompat
 import com.xiaod.agent.core.AppGraph
+import com.xiaod.agent.core.voice.VoiceSnapshot
 import com.xiaod.agent.core.voice.VoiceStandbyState
+import com.xiaod.agent.notify.FocusParamJson
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -40,7 +47,9 @@ class VoiceStandbyService : Service() {
         if (!ensureForeground()) return
 
         observeJob = scope.launch {
-            AppGraph.voice.snapshot.collectLatest { latest ->
+            val idle = AppGraph.repository.activeTasks.map { it.isEmpty() }.distinctUntilChanged()
+            AppGraph.voice.snapshot.combine(idle) { voice, _ -> voice }.collectLatest { latest ->
+                if (latest != AppGraph.voice.snapshot.value) return@collectLatest
                 when {
                     latest.state == VoiceStandbyState.OFF -> {
                         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -56,7 +65,20 @@ class VoiceStandbyService : Service() {
                         stopSelf()
                     }
 
-                    else -> AppGraph.notifications.renderVoice(latest)
+                    else -> {
+                        redrawVoice(latest)
+                        // 状态变化或服务销毁会取消续期。只更新尚在通知栏的同一条待命通知。
+                        while (latest.enabled && latest.state == VoiceStandbyState.STANDBY) {
+                            delay((FocusParamJson.VOICE_ISLAND_SECONDS - 60) * 1000L)
+                            if (AppGraph.voice.snapshot.value != latest) break
+                            if (!AppGraph.prefs.focusNotificationExperiment || !islandAvailable(latest)) continue
+                            val posted = runCatching {
+                                getSystemService(NotificationManager::class.java)?.activeNotifications
+                                    ?.any { it.id == NOTIFICATION_ID && it.tag == null }
+                            }.getOrNull()
+                            if (posted == true) redrawVoice(latest)
+                        }
+                    }
                 }
             }
         }
@@ -82,12 +104,12 @@ class VoiceStandbyService : Service() {
             if (Build.VERSION.SDK_INT >= 30) {
                 startForeground(
                     NOTIFICATION_ID,
-                    AppGraph.notifications.buildVoice(snapshot),
+                    AppGraph.notifications.buildVoice(snapshot, islandAvailable(snapshot)),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
                 )
             } else {
                 // microphone FGS type was added in Android 11; Android 10 keeps a plain FGS.
-                startForeground(NOTIFICATION_ID, AppGraph.notifications.buildVoice(snapshot))
+                startForeground(NOTIFICATION_ID, AppGraph.notifications.buildVoice(snapshot, islandAvailable(snapshot)))
             }
             true
         } catch (e: Exception) {
@@ -144,6 +166,17 @@ class VoiceStandbyService : Service() {
         const val ACTION_STOP = "com.xiaod.agent.voice.STOP"
         private const val NOTIFICATION_ID = com.xiaod.agent.notify.NotificationController.VOICE_NOTIFICATION_ID
         private val nextInstanceToken = AtomicLong(0L)
+
+        // 任务和核对卡优先。空白会话听写时 1001 已负责显示「在听」，避免双岛。
+        private fun islandAvailable(voice: VoiceSnapshot): Boolean =
+            AppGraph.repository.activeTasks.value.isEmpty() &&
+                (voice.state == VoiceStandbyState.STANDBY || !AppGraph.repository.current().isIdle)
+
+        internal fun redrawVoice(voice: VoiceSnapshot) {
+            if (voice.isActive && !voice.state.isTerminalStop) {
+                AppGraph.notifications.renderVoice(voice, islandAvailable(voice))
+            }
+        }
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(

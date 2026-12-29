@@ -194,7 +194,7 @@ object AppGraph {
             context = app,
             prefs = prefs,
             repository = repository,
-            engine = engine,
+            submitUserMessage = engine::submitUserMessage,
             scope = voiceScope,
         )
         cuaOrchestrator = orchestrator

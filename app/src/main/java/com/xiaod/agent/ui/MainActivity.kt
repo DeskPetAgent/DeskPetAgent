@@ -289,6 +289,7 @@ class MainActivity : ComponentActivity() {
                     onToggleFocus = { enabled ->
                         AppGraph.prefs.focusNotificationExperiment = enabled
                         focusExperiment = enabled
+                        com.xiaod.agent.service.VoiceStandbyService.redrawVoice(AppGraph.voice.snapshot.value)
                         if (snapshot.listening || snapshot.phase.isActive) {
                             AppGraph.notifications.render(snapshot)
                         }
@@ -296,6 +297,7 @@ class MainActivity : ComponentActivity() {
                     onTogglePromoted = { enabled ->
                         AppGraph.prefs.promotedLiveUpdate = enabled
                         promotedLiveUpdate = enabled
+                        com.xiaod.agent.service.VoiceStandbyService.redrawVoice(AppGraph.voice.snapshot.value)
                         if (snapshot.listening || snapshot.phase.isActive) {
                             AppGraph.notifications.render(snapshot)
                         }

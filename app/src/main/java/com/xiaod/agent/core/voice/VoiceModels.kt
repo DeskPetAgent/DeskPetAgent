@@ -298,6 +298,44 @@ object VoiceCommandParser {
         return text
     }
 
+    // 双唤醒只表明可以听下一句。ASR 的 Final（包括长句）本身不代表用户要求提交。
+    private val wakePrefix = Regex("""^(?:小\s*[dD滴迪弟第][\s\p{P}…]*)+""")
+    private const val fillers = "嗯唔呃额啊哦噢呀哎诶喂唉"
+    private val shortRequests = setOf(
+        "停", "停止", "暂停", "继续", "返回", "取消", "重试", "重来", "再说一遍",
+        "你好", "在吗", "你是谁", "为什么", "天气", "时间", "日期", "日程", "待办",
+    )
+    private val requestPrefixes = listOf(
+        "帮我", "帮忙", "替我", "请帮我", "麻烦你", "我想问", "请问", "告诉我", "能不能帮我", "你能帮我",
+        "打开", "查看", "查一下", "查查", "搜索", "导航到", "提醒我", "设置闹钟", "新建", "播放",
+        "翻译", "解释", "总结", "写一个", "写一段", "介绍一下", "算一下", "讲个", "说一下",
+    )
+    private val questionPrefixes = listOf("什么是", "怎么", "如何", "为什么", "你能做", "什么时候")
+    private val everydayQuestion = Regex(
+        """(?:现在|今天|明天|后天)?(?:几点(?:钟)?(?:了)?|星期几|周几|几月几号|几号|天气(?:怎么样|如何)?|会下雨吗)""",
+    )
+    private val messageRequest = Regex(
+        """(?:给.{1,16}(?:发|回)(?:一?[个条])?(?:消息|微信|短信|信息).*|回复?.{1,16}说.+)""",
+    )
+    private val standaloneRefusal = Regex(
+        """(?:先|暂时)?(?:别|不|不要|不用|不需要|拒绝|取消)(?:确认)?(?:发送|执行|发)(?:了|吧)?""",
+    )
+
+    internal fun automaticCommand(finalText: String): String? {
+        val command = cleanCommand(finalText.trimStart().replaceFirst(wakePrefix, "")) ?: return null
+        // 只用归一化文本判断意图，不改写提交给任务引擎的内容。自由口述仍可点麦克风手动发送。
+        val key = normalize(command).filter { it.isLetterOrDigit() }.trim { it in fillers }
+        if (key in shortRequests || everydayQuestion.matches(key) || messageRequest.matches(key)) return command
+        // 「如何取消发送」是提问，不能把其中的操作词当成独立的审批口令。
+        if (questionPrefixes.any { key.startsWith(it) && key.length > it.length }) return command
+        val prefix = requestPrefixes.firstOrNull { key.startsWith(it) } ?: return null
+        val body = key.removePrefix(prefix).trim { it in fillers }
+        if (body.isEmpty() || body in allWakeTokens || body in confirmPhrases || body in rejectedPhrases ||
+            body == "确认" || body == "确定" || body == "不是" || standaloneRefusal.matches(body)
+        ) return null
+        return command
+    }
+
     fun parseConfirmation(
         raw: String,
         target: String = "",

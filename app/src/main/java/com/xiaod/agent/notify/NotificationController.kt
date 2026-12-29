@@ -217,20 +217,20 @@ class NotificationController(
     }
 
     /** 独立的语音待命前台服务通知，避免覆盖任务进度/确认通知。 */
-    fun renderVoice(snapshot: VoiceSnapshot) {
+    fun renderVoice(snapshot: VoiceSnapshot, islandAvailable: Boolean = false) {
         val notificationManager = manager ?: return
         if (snapshot.state == VoiceStandbyState.OFF) {
             notificationManager.cancel(VOICE_NOTIFICATION_ID)
             return
         }
         try {
-            notificationManager.notify(VOICE_NOTIFICATION_ID, buildVoice(snapshot))
+            notificationManager.notify(VOICE_NOTIFICATION_ID, buildVoice(snapshot, islandAvailable))
         } catch (e: Exception) {
             Log.w(TAG, "voice notify failed", e)
         }
     }
 
-    fun buildVoice(snapshot: VoiceSnapshot): Notification {
+    fun buildVoice(snapshot: VoiceSnapshot, islandAvailable: Boolean = false): Notification {
         val title = "小 D · 语音待命"
         val text = voiceTextFor(snapshot)
         val publicNotification = Notification.Builder(context, NotificationChannels.VOICE_STANDBY)
@@ -257,6 +257,11 @@ class NotificationController(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
+        val islandLabel = FocusParamJson.voiceLabel(snapshot, islandAvailable && !isDeviceLocked())
+        val promote = Build.VERSION.SDK_INT >= 36 && prefs.promotedLiveUpdate
+        if (Build.VERSION.SDK_INT >= 36 && promote && islandLabel != null) {
+            builder.setShortCriticalText(islandLabel)
+        }
         if (snapshot.state == VoiceStandbyState.PAUSED_LOCKED ||
             snapshot.state == VoiceStandbyState.STOPPED_PERMISSION_REVOKED ||
             snapshot.state == VoiceStandbyState.STOPPED_UNAVAILABLE ||
@@ -278,7 +283,15 @@ class NotificationController(
                 pendingIntent = voiceStopIntent(),
             ),
         )
-        return builder.build()
+        val notification = builder.build()
+        if (islandLabel != null) {
+            if (promote) notification.extras.putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true)
+            if (prefs.focusNotificationExperiment) {
+                val json = FocusParamJson.voice(islandLabel, PIC_KEY_LOGO, sequenceGenerator.next())
+                attachFocus(notification, json)
+            }
+        }
+        return notification
     }
 
     fun cancelVoiceNotification() {
@@ -413,9 +426,7 @@ class NotificationController(
             (snapshot.phase.isActive || snapshot.listening || terminalOnIsland)
         ) {
             buildFocusParam(snapshot, terminalOnIsland)?.let { json ->
-                notification.extras.putString(EXTRA_MIUI_FOCUS_PARAM, json)
-                notification.extras.putBoolean(EXTRA_MIUI_FOCUS_SHOW, true)
-                notification.extras.putBundle(EXTRA_MIUI_FOCUS_PICS, buildFocusPicsBundle())
+                attachFocus(notification, json)
             }
         }
 
@@ -762,6 +773,12 @@ class NotificationController(
 
         JSONObject().put("param_v2", v2).toString()
     }.getOrNull()
+
+    private fun attachFocus(notification: Notification, json: String) {
+        notification.extras.putString(EXTRA_MIUI_FOCUS_PARAM, json)
+        notification.extras.putBoolean(EXTRA_MIUI_FOCUS_SHOW, true)
+        notification.extras.putBundle(EXTRA_MIUI_FOCUS_PICS, buildFocusPicsBundle())
+    }
 
     private fun buildFocusPicsBundle(): Bundle = Bundle().apply {
         putParcelable(PIC_KEY_LOGO, Icon.createWithResource(context, R.drawable.xiao_d_avatar))

@@ -11,9 +11,9 @@ import android.os.Looper
 import android.os.PowerManager
 import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
-import com.xiaod.agent.core.AgentEngine
 import com.xiaod.agent.core.AppPreferences
 import com.xiaod.agent.core.model.ConfirmationRequest
+import com.xiaod.agent.core.model.TaskPhase
 import com.xiaod.agent.core.model.TaskSnapshot
 import com.xiaod.agent.core.state.TaskStateRepository
 import com.xiaod.agent.service.VoiceStandbyService
@@ -37,7 +37,7 @@ class VoiceStandbyController(
     private val context: Context,
     private val prefs: AppPreferences,
     private val repository: TaskStateRepository,
-    private val engine: AgentEngine,
+    private val submitUserMessage: (String, (String) -> Unit) -> Unit,
     private val scope: CoroutineScope,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
@@ -160,7 +160,6 @@ class VoiceStandbyController(
         coordinator.singleTurnKeepsStandby = false
         coordinator.resetTaskBinding()
         restartPolicy.onReadyOrValidPcm()
-        clearPendingDictation()
         shutdownCapture()
         cancelTimers()
         if (_speakingMessageId.value == null) {
@@ -228,12 +227,8 @@ class VoiceStandbyController(
         }
         val pending = _partialTranscript.value.trim()
         val combined = VoiceDictationAccumulator.join(listOf(prefix), pending)
-        if (combined.isNotEmpty()) {
-            onSubmitted()
-            handleCommandFinal(combined)
-        } else {
-            cancelCurrentCommand()
-        }
+        // 明确点 ↑ 时允许发送「不是」等简短回复。只有实际提交时才清除输入框。
+        finishCommand(VoiceCommandParser.cleanCommand(combined), onSubmitted)
     }
 
     /** 手动点击浅灰圆 ■：结束本轮录音并把完整识别文字送回输入框供编辑（绝不自动发送）。 */
@@ -375,7 +370,6 @@ class VoiceStandbyController(
         coordinator.serviceActive = false
         unregisterScreenReceiver()
         unregisterAppOpsWatcher()
-        clearPendingDictation()
         shutdownCapture()
         cancelTimers()
         if (_speakingMessageId.value == null) {
@@ -671,7 +665,6 @@ class VoiceStandbyController(
             syncTransition(VoiceEvent.UNAVAILABLE, capability.summary, enabled = false)
             return
         }
-        clearPendingDictation()
         shutdownCapture()
         cancelTimers()
         coordinator.listeningMode = VoiceListenMode.DICTATION
@@ -780,7 +773,7 @@ class VoiceStandbyController(
                     }
                 }
 
-                VoiceListenMode.COMMAND -> handleCommandFinal(event.text)
+                VoiceListenMode.COMMAND -> handleWakeFinal(event.text)
                 VoiceListenMode.DICTATION -> handleDictationFinal(event.text)
                 null -> Unit
             }
@@ -800,7 +793,7 @@ class VoiceStandbyController(
                 _snapshot.value = coordinator.updateMessage("正在听写，说完点右侧按钮暂停或发送")
             } else {
                 scheduleCommandTimeout()
-                _snapshot.value = coordinator.updateMessage("正在听，请直接说指令（无需喊小 D）")
+                _snapshot.value = coordinator.updateMessage("正在听，可以说「帮我…」或「现在几点」")
             }
         }
     }
@@ -872,7 +865,6 @@ class VoiceStandbyController(
     }
 
     private fun resolveDictationDisposition(disposition: DictationDisposition, rawText: String) {
-        clearPendingDictation()
         cancelTimers()
         val effectiveRaw = rawText.trim().ifEmpty { _partialTranscript.value.trim() }
         shutdownCapture()
@@ -899,21 +891,44 @@ class VoiceStandbyController(
         }
     }
 
-    private fun handleCommandFinal(text: String) {
+    private fun handleWakeFinal(text: String) {
+        if (_snapshot.value.state != VoiceStandbyState.LISTENING_COMMAND) return
+        if (isLocked() || !isInteractive() || !hasMicrophonePermission()) {
+            cancelCurrentCommand()
+            return
+        }
+        // 当前浏览的会话不一定是待确认的会话，免提语音不能抢占核对卡。
+        val awaitingReview = repository.current().phase.requiresManualReview ||
+            repository.activeTasks.value.any { it.phase.requiresManualReview }
+        if (awaitingReview) {
+            finishCommand(null, emptyMessage = "有待核对的操作，请手动查看确认卡")
+            return
+        }
+        finishCommand(VoiceCommandParser.automaticCommand(text))
+    }
+
+    private val TaskPhase.requiresManualReview: Boolean
+        get() = this == TaskPhase.WAITING_CONFIRMATION || this == TaskPhase.INTERRUPTED_VERIFYING
+
+    private fun finishCommand(
+        command: String?,
+        onSubmitted: (() -> Unit)? = null,
+        emptyMessage: String = "未发送。请重新唤醒后说「帮我…」，或点按麦克风听写",
+    ) {
         if (_snapshot.value.state != VoiceStandbyState.LISTENING_COMMAND) return
         cancelTimers()
         shutdownCapture()
-        val command = VoiceCommandParser.cleanCommand(text)
         if (command == null) {
             audioFocus.abandon()
             setRepositoryListening(false)
             if (coordinator.singleTurnActive) {
                 finishSingleTurn("没有听清有效指令，已结束")
             } else {
-                resumeStandbyOrStop("只听到唤醒词或空白，已回到待命")
+                resumeStandbyOrStop(emptyMessage)
             }
             return
         }
+        onSubmitted?.invoke()
         submitCommand(command)
     }
 
@@ -955,7 +970,7 @@ class VoiceStandbyController(
         setRepositoryListening(false)
         val submissionId = coordinator.beginCommandSubmission()
         syncSnapshot()
-        engine.submitUserMessage(command) { boundTaskId ->
+        submitUserMessage(command) { boundTaskId ->
             mainHandler.post {
                 if (coordinator.onTaskBound(submissionId, boundTaskId)) {
                     syncSnapshot()
@@ -1011,19 +1026,9 @@ class VoiceStandbyController(
         timeoutJob = scope.launch {
             delay(COMMAND_WINDOW_MS)
             if (_snapshot.value.state != VoiceStandbyState.LISTENING_COMMAND) return@launch
-            val pending = _partialTranscript.value.trim()
-            if (pending.isNotEmpty()) {
-                handleCommandFinal(pending)
-                return@launch
-            }
-            shutdownCapture()
-            audioFocus.abandon()
-            setRepositoryListening(false)
-            if (coordinator.singleTurnActive) {
-                finishSingleTurn("没有听到有效指令，已结束")
-            } else {
-                resumeStandbyOrStop("没有听到有效指令，已回到待命")
-            }
+            if (coordinator.listeningMode != VoiceListenMode.COMMAND) return@launch
+            // Partial 只供预览和手动提交，可能是上个静音段残留，绝不能代替最终结果。
+            finishCommand(null)
         }
     }
 
@@ -1052,6 +1057,7 @@ class VoiceStandbyController(
 
     private fun shutdownCapture() {
         cancelRestart()
+        clearPendingDictation()
         _audioLevels.value = waveformBuffer.reset(stopAccepting = true)
         _partialTranscript.value = ""
         speech.stop()
