@@ -9,6 +9,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import org.json.JSONException
 import java.io.IOException
+import com.xiaod.agent.core.cua.VisionStreamRuntimeRegistry
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -96,7 +97,10 @@ open class DeepSeekClient(
                                 return@submit
                             }
                             try {
-                                connection.outputStream.use { it.write(body) }
+                                connection.outputStream.use { output ->
+                                    if (!cont.isActive) return@submit
+                                    request.writeAuthorizedBody(output, body)
+                                }
                                 val code = connection.responseCode
                                 val responseBody = readBody(
                                     if (code in 200..299) connection.inputStream else connection.errorStream,
@@ -293,9 +297,13 @@ open class DeepSeekClient(
     }
 
     private fun httpError(code: Int, body: String, apiKey: String): DeepSeekApiException {
-        // 关键顺序：取未预洗原文先整体抹除图像 data URI（防 `sk-****` 切碎内嵌 base64），再按 Key 与通用规则脱敏并截断 240。
+        // 关键顺序：取未预洗原文先整体抹除图像 data URI（防 `sk-****` 切碎内嵌 base64），再按完整 Key 与线性字段扫描脱敏；
+        // R3-FINAL-P2-03：若敏感字段引号/结构边界无法确认（例如被截断或畸形嵌套引号），直接省略上游诊断正文，只保留固定状态文案。
         val apiMessage = DeepSeekResponseParser.errorMessage(body, redact = false)
-            ?.let { sanitizeMessage(it, apiKey).take(240) }
+            ?.let { raw ->
+                val report = sanitizeMessageWithReport(raw, apiKey)
+                if (report.hadAmbiguousBoundary) null else report.text.take(240)
+            }
         val userMessage = when (code) {
             400 -> "请求参数错误${apiMessage?.let { "：$it" } ?: ""}"
             401 -> "${serviceLabel} API Key 无效或已过期，请在设置中更新"
@@ -318,9 +326,12 @@ open class DeepSeekClient(
      *    无 subtype/通配 subtype、分号前与 MIME 折行空白、连续空分号、折行/`\/`/`%xx` base64、零分隔相邻双 URI）；
      *    若 Key（或其 URL 编码形式）含非 base64 字符嵌在 base64 中段，再在「等长 X 填充替换 Key」的平行串上跑同一扫描器；
      *    同时吸收与任意图像区间重叠的 Key 出现跨度（防尾字母 `d`/`data` 重叠切碎 Key 前缀），取并集一次性抹除；
-     * 2. 先按完整 Key（及其 URL 编码形式）字面替换为 `****`，再跑通用 O(n) `redactSecrets` 兜底。
+     * 2. 先按完整 Key（及其 URL 编码形式）字面替换为 `****`，再跑通用 O(n) `redactSecretsWithReport` 完整替换敏感字段并兜底。
      */
-    internal fun sanitizeMessage(raw: String, apiKey: String): String {
+    internal fun sanitizeMessage(raw: String, apiKey: String): String =
+        sanitizeMessageWithReport(raw, apiKey).text
+
+    private fun sanitizeMessageWithReport(raw: String, apiKey: String): RedactionReport {
         val k = apiKey.trim()
         val encodedKey = if (k.length >= 3) {
             runCatching { URLEncoder.encode(k, Charsets.UTF_8.name()) }.getOrNull()?.takeIf { it != k }
@@ -353,7 +364,7 @@ open class DeepSeekClient(
         keyVariants.forEach { variant ->
             keyRedacted = keyRedacted.replace(variant, "****")
         }
-        return redactSecrets(keyRedacted)
+        return redactSecretsWithReport(keyRedacted)
     }
 
     private fun expandRangesForOverlappingKeys(
@@ -808,4 +819,19 @@ open class DeepSeekClient(
             return i
         }
     }
+}
+
+/** 获取连接输出流可能经历排队和 TLS 握手。写第一个字节前重新检查原始帧的授权。 */
+internal fun DeepSeekRequest.writeAuthorizedBody(output: java.io.OutputStream, body: ByteArray) {
+    messages.forEach { message ->
+        message.contentParts?.forEach { part ->
+            if (part is LlmContentPart.ImageDataUrl &&
+                (VisionStreamRuntimeRegistry.isImageEgressBlockedByUser() ||
+                    part.egressEpoch != VisionStreamRuntimeRegistry.imageEgressEpoch())
+            ) {
+                throw DeepSeekNetworkException("image_egress_blocked_by_user")
+            }
+        }
+    }
+    output.write(body)
 }

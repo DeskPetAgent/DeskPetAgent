@@ -90,6 +90,10 @@ fun stripMarkdownCodeFence(raw: String): String {
 
 private const val MIN_FENCED_RIL_CHARS = 8
 
+private fun SanitizedVisionFrame.isAuthorizationCurrent(): Boolean =
+    !VisionStreamRuntimeRegistry.isImageEgressBlockedByUser() &&
+        egressEpoch == VisionStreamRuntimeRegistry.imageEgressEpoch()
+
 /**
  * 视觉快脑客户端：每次请求读取最新 [CuaVisionConfig]，严格校验 `config.usable`（含 bindingValid 与 urlValid），
  * 使用独立 `DeepSeekClient(serviceLabel = "视觉模型")` 与 `config.toDeepSeekConfig()` 发请求，
@@ -112,7 +116,7 @@ class VisionCuaRilClient(
         visionFrame: SanitizedVisionFrame?,
     ): Result<CuaRilTurnOutput> {
         if (visionFrame == null) return Result.failure(IllegalStateException("vision_frame_missing"))
-        if (VisionStreamRuntimeRegistry.isImageEgressBlockedByUser()) {
+        if (!visionFrame.isAuthorizationCurrent()) {
             return Result.failure(ImageEgressBlockedException())
         }
         val config = runCatching { visionConfigProvider() }.getOrElse {
@@ -120,13 +124,10 @@ class VisionCuaRilClient(
         }
         if (!config.usable) return Result.failure(IllegalStateException("vision_unavailable_or_incomplete"))
         return try {
-            val epochBeforeBuild = VisionStreamRuntimeRegistry.imageEgressEpoch()
             // buildRequest / toDeepSeekConfig 放入 try 内：任何映射异常都收敛为 Result.failure 供 Hybrid 降级。
             val request = buildRequest(config, maskedTreePrompt, visionFrame)
             // P2-1：HTTP 发出前复核隐私阻断锁与图像授权代次未变（防组请求/写图期间停止共享仍发出带图请求）。
-            if (VisionStreamRuntimeRegistry.isImageEgressBlockedByUser() ||
-                VisionStreamRuntimeRegistry.imageEgressEpoch() != epochBeforeBuild
-            ) {
+            if (!visionFrame.isAuthorizationCurrent()) {
                 return Result.failure(ImageEgressBlockedException())
             }
             val response = client.chat(config.toDeepSeekConfig(), request, totalTimeoutMs = TURN_TIMEOUT_MS)
@@ -137,10 +138,11 @@ class VisionCuaRilClient(
                 Result.failure(VisionInvalidOutputException())
             } else {
                 val chunks = content.lines().map { "$it\n" }
-                if (isValidVisionRilOutput(chunks)) {
-                    Result.success(CuaRilTurnOutput(chunks = chunks, usedVision = true))
-                } else {
-                    Result.failure(VisionInvalidOutputException())
+                // 等待回包或解析期间可能已撤销并重新授权，旧帧的规划不能交给执行器。
+                when {
+                    !isValidVisionRilOutput(chunks) -> Result.failure(VisionInvalidOutputException())
+                    !visionFrame.isAuthorizationCurrent() -> Result.failure(ImageEgressBlockedException())
+                    else -> Result.success(CuaRilTurnOutput(chunks = chunks, usedVision = true))
                 }
             }
         } catch (ce: CancellationException) {
@@ -168,6 +170,7 @@ class VisionCuaRilClient(
                         mimeType = CuaVisionFrameSanitizer.JPEG_MIME,
                         base64Data = visionFrame.jpegBase64,
                         detail = "low",
+                        egressEpoch = visionFrame.egressEpoch,
                     ),
                 ),
             ),
@@ -209,7 +212,7 @@ class HybridCuaRilClient(
         visionFrame: SanitizedVisionFrame?,
     ): Result<CuaRilTurnOutput> {
         val visionConfig = runCatching { visionConfigProvider() }.getOrDefault(CuaVisionConfig())
-        if (visionFrame != null && visionConfig.usable && !VisionStreamRuntimeRegistry.isImageEgressBlockedByUser()) {
+        if (visionFrame != null && visionConfig.usable && visionFrame.isAuthorizationCurrent()) {
             val visionResult: Result<CuaRilTurnOutput> = try {
                 visionClient.generateTurnChunks(goal, maskedTreePrompt, historyTrace, visionFrame)
             } catch (ce: CancellationException) {
@@ -219,11 +222,12 @@ class HybridCuaRilClient(
             }
             if (visionResult.isSuccess) {
                 val output = visionResult.getOrThrow()
-                if (isValidVisionRilOutput(output.chunks)) {
-                    return Result.success(output.copy(usedVision = true))
+                // 即使替换了视觉客户端，也要在采用规划前独立复核来源帧的授权。
+                when {
+                    !isValidVisionRilOutput(output.chunks) -> onFallback(INVALID_OUTPUT_FALLBACK_LOG)
+                    !visionFrame.isAuthorizationCurrent() -> onFallback(describeFallback(ImageEgressBlockedException()))
+                    else -> return Result.success(output.copy(usedVision = true))
                 }
-                // 防御自报告成功但内容为空/非 RIL 的视觉客户端实现。
-                onFallback(INVALID_OUTPUT_FALLBACK_LOG)
             } else {
                 val error = visionResult.exceptionOrNull()
                 if (error is CancellationException) throw error

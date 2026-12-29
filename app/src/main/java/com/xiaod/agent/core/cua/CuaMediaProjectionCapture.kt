@@ -246,6 +246,7 @@ class ScreenVisionStreamSessionGuard {
 
     private val lock = Any()
     private var state: State = State.CREATED
+    private var earlyResize: Pair<Int, Int>? = null
 
     fun currentState(): State = synchronized(lock) { state }
 
@@ -274,6 +275,23 @@ class ScreenVisionStreamSessionGuard {
         } else {
             false
         }
+    }
+
+    /** 创建显示时 Binder 可能已通知首个尺寸。记录本会话最后一次通知，显示就绪前不启动防抖计时。 */
+    internal fun deferInitialResize(width: Int, height: Int): Boolean = synchronized(lock) {
+        when (state) {
+            State.RUNNING, State.PAUSED_CONTENT_HIDDEN -> false
+            State.STOPPED -> true
+            else -> {
+                earlyResize = width to height
+                true
+            }
+        }
+    }
+
+    internal fun takeInitialResize(): Pair<Int, Int>? = synchronized(lock) {
+        if (state != State.RUNNING && state != State.PAUSED_CONTENT_HIDDEN) return null
+        earlyResize.also { earlyResize = null }
     }
 
     fun onVirtualDisplayReady(): Boolean = synchronized(lock) {
@@ -317,6 +335,7 @@ class ScreenVisionStreamSessionGuard {
         if (state == State.STOPPED) {
             false
         } else {
+            earlyResize = null
             state = State.STOPPED
             true
         }
@@ -536,6 +555,11 @@ interface StreamAwareVisionProvider {
     fun latestStreamMeta(): StreamFrameMeta?
     fun clearStreamFramesNow(reason: String)
     fun stopStreamSession(reason: String)
+
+    /** 显式急停入口：停流并同步作废此次急停前已签发的待领取授权令牌（默认回落 [stopStreamSession]）。 */
+    fun emergencyStopStreamSession(reason: String) {
+        stopStreamSession(reason)
+    }
 }
 
 /**
@@ -638,6 +662,10 @@ class CompositeVisionFrameProvider(
     override fun stopStreamSession(reason: String) {
         VisionStreamRuntimeRegistry.stopStreamAndReleaseProjection(reason)
     }
+
+    override fun emergencyStopStreamSession(reason: String) {
+        VisionStreamRuntimeRegistry.emergencyStopStreamAndRevokePendingTokens(reason)
+    }
 }
 
 /** 高速流进程内运行句柄（由 `ScreenVisionStreamService` 在 RUNNING 时注册，销毁时仅自身注销）。 */
@@ -693,6 +721,40 @@ object DeferredReleaseScheduler {
 }
 
 /**
+ * R3-FINAL-P2-02：统一锁边界下的「锁外构造局部资源 + 锁内复核会话归属发布 + 未发布就地释放」协调器（纯 Kotlin）。
+ * `ScreenVisionStreamService.createImageReaderAndDisplayLocked` 直接调用本协调器，避免异锁发布导致停服摘取漏释放半组资源。
+ */
+object StreamSessionDisplayPublisher {
+    fun <R : Any, D : Any> createAndPublish(
+        lock: Any,
+        isEligibleBeforeCreate: () -> Boolean,
+        createReader: () -> R,
+        createDisplay: (R) -> D?,
+        tryPublishLocked: (R, D) -> Boolean,
+        releaseReader: (R) -> Unit,
+        releaseDisplay: (D) -> Unit,
+    ): Boolean {
+        val eligible = synchronized(lock) { isEligibleBeforeCreate() }
+        if (!eligible) throw IllegalStateException("callback_not_registered")
+        val reader = createReader()
+        var display: D? = null
+        var published = false
+        try {
+            val createdDisplay = createDisplay(reader)
+                ?: throw IllegalStateException("virtual_display_null")
+            display = createdDisplay
+            published = synchronized(lock) { tryPublishLocked(reader, createdDisplay) }
+            return published
+        } finally {
+            if (!published) {
+                display?.let { d -> runCatching { releaseDisplay(d) } }
+                runCatching { releaseReader(reader) }
+            }
+        }
+    }
+}
+
+/**
  * UI 可见的高速流运行状态（只含状态布尔、生效帧间隔、隐私阻断标志与中文状态说明，不含任何图像或令牌）。
  * - [sessionActive]：MediaProjection / 前台服务会话仍存活（即便 `PAUSED_CONTENT_HIDDEN` 画面暂不可见也为 true，保证「停止画面流」入口常显）；
  * - [running]：当前正在摄入本机变化检测帧（可取帧）。
@@ -728,9 +790,11 @@ fun handleScreenVisionStreamNotificationStop(
  * - 注销采用 CAS 仅注销自身句柄，防旧服务实例迟到 `onDestroy` 误清新实例状态。
  */
 object VisionStreamRuntimeRegistry {
+    private val lifecycleLock = Any()
     private val activeHandle = AtomicReference<CuaStreamRuntimeHandle?>(null)
     private val imageEgressBlockedByUser = AtomicBoolean(false)
     private val imageEgressEpoch = AtomicLong(0L)
+    private val emergencyStopGeneration = AtomicLong(0L)
     private val _uiStatus = MutableStateFlow(ScreenStreamUiStatus())
     val uiStatus: StateFlow<ScreenStreamUiStatus> = _uiStatus.asStateFlow()
 
@@ -779,25 +843,76 @@ object VisionStreamRuntimeRegistry {
     /** 当前图像授权代次（任何置锁或显式解除阻断都会单调递增，用于发 HTTP 前检测授权状态变化）。 */
     fun imageEgressEpoch(): Long = imageEgressEpoch.get()
 
-    fun isImageEgressBlockedByUser(): Boolean {
+    /** 显式急停单调代次：每次 `EMERGENCY_STOP` 递增，用于界定急停前已签发或已领取但未注册的投屏令牌失效边界。 */
+    fun emergencyStopGeneration(): Long = emergencyStopGeneration.get()
+
+    // 令牌的读代次与入盒必须和急停的递增、清盒串行，防止旧 offer 在急停后覆盖新授权。
+    internal fun <T> issueProjectionToken(issue: (Long, Long) -> T): T = synchronized(lifecycleLock) {
+        issue(emergencyStopGeneration.get(), imageEgressEpoch.get())
+    }
+
+    fun isImageEgressBlockedByUser(): Boolean = synchronized(lifecycleLock) {
         if (imageEgressBlockedByUser.get()) return true
         val persisted = blockStateLoader?.let { loader -> runCatching { loader() }.getOrNull() }
         if (persisted?.first == true) {
             imageEgressBlockedByUser.set(true)
             return true
         }
-        return false
+        false
     }
 
     fun registerActive(handle: CuaStreamRuntimeHandle, intervalMs: Long, message: String) {
+        registerActiveIfCurrent(handle, intervalMs, message, emergencyStopGeneration())
+    }
+
+    /** 最后一次资格检查与发布共用锁。不得在该锁内调用服务句柄（服务持有 captureLock 时也会注册）。 */
+    fun registerActiveIfCurrent(
+        handle: CuaStreamRuntimeHandle,
+        intervalMs: Long,
+        message: String,
+        expectedEmergencyStopGen: Long,
+        expectedEgressEpoch: Long = imageEgressEpoch(),
+        running: Boolean = true,
+    ): Boolean = synchronized(lifecycleLock) {
+        if (emergencyStopGeneration.get() != expectedEmergencyStopGen ||
+            imageEgressEpoch.get() != expectedEgressEpoch || isImageEgressBlockedByUser()
+        ) {
+            return false
+        }
         activeHandle.set(handle)
         _uiStatus.value = ScreenStreamUiStatus(
-            running = true,
+            running = running,
             intervalMs = CuaVisionStreamTuning.clampIntervalMs(intervalMs),
             message = message,
-            imageEgressBlocked = isImageEgressBlockedByUser(),
+            imageEgressBlocked = false,
             sessionActive = true,
         )
+        true
+    }
+
+    /**
+     * 初始化失败时还没注册句柄，不能靠 unregister 发布原因。若连启动请求都未被系统受理，
+     * 只能在交接盒仍持有本次令牌时撤销它、停掉被替换的旧会话。锁内仅执行交接盒 CAS。
+     */
+    internal fun reportStartFailureIfCurrent(
+        message: String,
+        expectedEmergencyStopGen: Long,
+        expectedEgressEpoch: Long,
+        withdrawPending: (() -> Boolean)? = null,
+    ): Boolean {
+        val old = synchronized(lifecycleLock) {
+            // 即使授权版本已变，启动被拒绝时也要丢掉本次尚未消费的 Intent，不能动新令牌。
+            if (withdrawPending != null && !withdrawPending()) return false
+            if (emergencyStopGeneration.get() != expectedEmergencyStopGen ||
+                imageEgressEpoch.get() != expectedEgressEpoch || isImageEgressBlockedByUser() ||
+                (withdrawPending == null && activeHandle.get() != null)
+            ) return false
+            val removed = activeHandle.getAndSet(null)
+            _uiStatus.value = ScreenStreamUiStatus(message = message)
+            removed
+        }
+        old?.let { runCatching { it.stopStreamAndReleaseProjection(message) } }
+        return true
     }
 
     fun publishStatus(
@@ -805,7 +920,9 @@ object VisionStreamRuntimeRegistry {
         running: Boolean = isStreamActive(),
         sessionActive: Boolean = running || _uiStatus.value.sessionActive,
         intervalMs: Long? = null,
-    ) {
+        owner: CuaStreamRuntimeHandle? = null,
+    ) = synchronized(lifecycleLock) {
+        if (owner != null && activeHandle.get() !== owner) return@synchronized
         val previous = _uiStatus.value
         val blocked = isImageEgressBlockedByUser()
         _uiStatus.value = ScreenStreamUiStatus(
@@ -817,7 +934,7 @@ object VisionStreamRuntimeRegistry {
         )
     }
 
-    fun unregister(handle: CuaStreamRuntimeHandle, message: String) {
+    fun unregister(handle: CuaStreamRuntimeHandle, message: String) = synchronized(lifecycleLock) {
         if (activeHandle.compareAndSet(handle, null)) {
             val blocked = isImageEgressBlockedByUser()
             _uiStatus.value = ScreenStreamUiStatus(
@@ -835,35 +952,39 @@ object VisionStreamRuntimeRegistry {
      * 阻断期间 `CompositeVisionFrameProvider` 连无障碍窗口截屏也不调用（纯文本树规划，0 图外发）。
      */
     fun blockImageEgressForUserRevocation(reason: String) {
-        imageEgressBlockedByUser.set(true)
-        imageEgressEpoch.incrementAndGet()
-        blockStateWriter?.let { writer -> runCatching { writer(true, reason) } }
-        stopStreamAndReleaseProjection(reason)
-        _uiStatus.value = ScreenStreamUiStatus(
-            running = false,
-            intervalMs = CuaVisionStreamTuning.DEFAULT_STREAM_INTERVAL_MS,
-            message = reason.ifBlank { imageEgressBlockedMessage() },
-            imageEgressBlocked = true,
-            sessionActive = false,
-        )
+        revokeImageEgress(reason, expectedEpoch = null)
     }
 
-    /** 仅在用户显式重新授权、显式点选无障碍窗口通道、或显式开启视觉开关时调用解除阻断（同时清持久化标志）。 */
-    fun unblockImageEgressByExplicitUserOptIn(message: String = "已按你的选择恢复窗口级视觉采集权限") {
-        imageEgressBlockedByUser.set(false)
-        imageEgressEpoch.incrementAndGet()
-        blockStateWriter?.let { writer -> runCatching { writer(false, null) } }
-        val running = isStreamActive()
-        if (!running) {
+    /** 系统的旧 onStop 可能晚于新授权。只有原授权仍有效时才允许它更改全局隐私状态。 */
+    internal fun revokeImageEgress(reason: String, expectedEpoch: Long?) {
+        val old = synchronized(lifecycleLock) {
+            if (expectedEpoch != null && expectedEpoch != imageEgressEpoch.get()) return
+            imageEgressBlockedByUser.set(true)
+            imageEgressEpoch.incrementAndGet()
+            clearPendingTokenHandoff()
+            val removed = activeHandle.getAndSet(null)
+            blockStateWriter?.let { writer -> runCatching { writer(true, reason) } }
             _uiStatus.value = ScreenStreamUiStatus(
-                running = false,
-                intervalMs = _uiStatus.value.intervalMs,
-                message = message,
-                imageEgressBlocked = false,
-                sessionActive = false,
+                message = reason.ifBlank { imageEgressBlockedMessage() },
+                imageEgressBlocked = true,
             )
-        } else {
-            publishStatus(_uiStatus.value.message, running = true, sessionActive = true)
+            removed
+        }
+        old?.let { runCatching { it.stopStreamAndReleaseProjection(reason) } }
+    }
+
+    /** 只在明确的用户操作后解除阻断。持久化写入和代次推进一起排序，避免迟到写入覆盖最新决定。 */
+    fun unblockImageEgressByExplicitUserOptIn(message: String = "已按你的选择恢复窗口级视觉采集权限") {
+        synchronized(lifecycleLock) {
+            imageEgressEpoch.incrementAndGet()
+            blockStateWriter?.let { writer -> runCatching { writer(false, null) } }
+            imageEgressBlockedByUser.set(false)
+            val previous = _uiStatus.value
+            _uiStatus.value = if (activeHandle.get() == null) {
+                ScreenStreamUiStatus(intervalMs = previous.intervalMs, message = message)
+            } else {
+                previous.copy(imageEgressBlocked = false)
+            }
         }
     }
 
@@ -894,16 +1015,50 @@ object VisionStreamRuntimeRegistry {
         // 先立刻更新 UI 状态与清句柄，确保后续回合同步走回落路径；同时调用句柄停服释放投影令牌。
         // R3 P2-4：本方法同时被系统 onStop 回调链（blockImageEgressForUserRevocation）调用，
         // 不再无归属全清交接盒；显式用户停止路径在全清处单独调用 clearPendingTokenHandoff()。
-        val handle = activeHandle.getAndSet(null)
-        val previous = _uiStatus.value
-        if (handle != null || previous.running || previous.sessionActive || isImageEgressBlockedByUser()) {
-            _uiStatus.value = ScreenStreamUiStatus(
-                running = false,
-                intervalMs = CuaVisionStreamTuning.DEFAULT_STREAM_INTERVAL_MS,
-                message = if (isImageEgressBlockedByUser()) imageEgressBlockedMessage() else reason.ifBlank { "高速画面流已停止" },
-                imageEgressBlocked = isImageEgressBlockedByUser(),
-                sessionActive = false,
-            )
+        val handle: CuaStreamRuntimeHandle?
+        synchronized(lifecycleLock) {
+            handle = activeHandle.getAndSet(null)
+            val previous = _uiStatus.value
+            if (handle != null || previous.running || previous.sessionActive || isImageEgressBlockedByUser()) {
+                _uiStatus.value = ScreenStreamUiStatus(
+                    running = false,
+                    intervalMs = CuaVisionStreamTuning.DEFAULT_STREAM_INTERVAL_MS,
+                    message = if (isImageEgressBlockedByUser()) imageEgressBlockedMessage() else reason.ifBlank { "高速画面流已停止" },
+                    imageEgressBlocked = isImageEgressBlockedByUser(),
+                    sessionActive = false,
+                )
+            }
+        }
+        if (handle != null) {
+            runCatching { handle.stopStreamAndReleaseProjection(reason) }
+        }
+    }
+
+    /**
+     * R3-FINAL-P2-01：显式 `EMERGENCY_STOP` 专用收口。
+     * 在同一 [lifecycleLock] 边界内同步递增 [emergencyStopGeneration]、全清待领取令牌交接盒、
+     * 摘除活跃句柄并更新非运行态，随后在锁外停止旧句柄：
+     * - 急停前已签发未领取的令牌立即失效；
+     * - 已领取但尚未注册为活跃会话的启动将在 [registerActiveIfCurrent] 校验失败并就地释放，绝不发布运行态；
+     * - 急停之后用户重新授权的新令牌获得更高代次，可正常领取一次；
+     * - 不影响普通清帧、切干跑或旧会话停流保留后续新授权的语义。
+     */
+    fun emergencyStopStreamAndRevokePendingTokens(reason: String) {
+        val handle: CuaStreamRuntimeHandle?
+        synchronized(lifecycleLock) {
+            emergencyStopGeneration.incrementAndGet()
+            clearPendingTokenHandoff()
+            handle = activeHandle.getAndSet(null)
+            val previous = _uiStatus.value
+            if (handle != null || previous.running || previous.sessionActive || isImageEgressBlockedByUser()) {
+                _uiStatus.value = ScreenStreamUiStatus(
+                    running = false,
+                    intervalMs = CuaVisionStreamTuning.DEFAULT_STREAM_INTERVAL_MS,
+                    message = if (isImageEgressBlockedByUser()) imageEgressBlockedMessage() else reason.ifBlank { "已触发安全急停，高速画面流已停止" },
+                    imageEgressBlocked = isImageEgressBlockedByUser(),
+                    sessionActive = false,
+                )
+            }
         }
         if (handle != null) {
             runCatching { handle.stopStreamAndReleaseProjection(reason) }
@@ -912,13 +1067,16 @@ object VisionStreamRuntimeRegistry {
 
     /** 仅测试使用：清空单例全部内存态与注入回调，防跨测试污染。 */
     internal fun resetForTests() {
-        blockStateLoader = null
-        blockStateWriter = null
-        tokenHandoffClearer = null
-        activeHandle.set(null)
-        imageEgressBlockedByUser.set(false)
-        imageEgressEpoch.incrementAndGet()
-        _uiStatus.value = ScreenStreamUiStatus()
+        synchronized(lifecycleLock) {
+            blockStateLoader = null
+            blockStateWriter = null
+            tokenHandoffClearer = null
+            activeHandle.set(null)
+            imageEgressBlockedByUser.set(false)
+            imageEgressEpoch.incrementAndGet()
+            emergencyStopGeneration.set(0L)
+            _uiStatus.value = ScreenStreamUiStatus()
+        }
     }
 }
 

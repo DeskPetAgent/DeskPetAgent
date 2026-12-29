@@ -1552,10 +1552,14 @@ class CuaTurnOrchestrator(
         jobToCancel?.cancel()
         CuaConfirmationRegistry.clear()
         guide.clearImmediately()
-        // 生命周期硬停同步收口高速画面流：急停/息屏/解绑直接停服释放录屏令牌；打断/取消先毫秒级清缓存帧。
+        // 生命周期硬停同步收口高速画面流：
+        // - 显式急停单独走 emergencyStopStreamSession：停流并同步作废急停前已签发/已领取未注册的投屏令牌（R3-FINAL-P2-01）；
+        // - 息屏/解绑停服释放当前投影，但不误清用户并发新授权；打断/取消只毫秒级清缓存帧。
         (visionFrameProvider as? StreamAwareVisionProvider)?.let { streamAware ->
             when (trigger) {
-                CuaLifecycleGuard.Trigger.EMERGENCY_STOP,
+                CuaLifecycleGuard.Trigger.EMERGENCY_STOP ->
+                    streamAware.emergencyStopStreamSession("触发安全硬停（${trigger.label}），已停止高速画面流并作废待领取授权令牌")
+
                 CuaLifecycleGuard.Trigger.SCREEN_OFF,
                 CuaLifecycleGuard.Trigger.ON_UNBIND,
                 -> streamAware.stopStreamSession("触发安全硬停（${trigger.label}），已停止高速画面流并释放录屏令牌")

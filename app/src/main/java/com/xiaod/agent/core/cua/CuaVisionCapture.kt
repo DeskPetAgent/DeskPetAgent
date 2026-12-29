@@ -28,6 +28,8 @@ data class SanitizedVisionFrame(
     val maskedRegionCount: Int,
     val dHash: Long,
     val jpegBytesSize: Int,
+    /** 只在内存中传到 HTTP 写入点，撤销再授权也不可复用上一代图像。 */
+    val egressEpoch: Long = VisionStreamRuntimeRegistry.imageEgressEpoch(),
 ) {
     override fun toString(): String = "SanitizedVisionFrame(bitmap=${bitmapWidth}x${bitmapHeight}, " +
         "captureBounds=$captureBounds, screen=${screenWidth}x$screenHeight, " +

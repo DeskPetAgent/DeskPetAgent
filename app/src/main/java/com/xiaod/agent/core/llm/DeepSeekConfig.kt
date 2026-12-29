@@ -103,16 +103,280 @@ private fun redactUrlToken(token: String): String {
     return scheme + "***@" + beforeQuery.substring(at + 1) + querySuffix
 }
 
-/** 错误信息、日志中再次兜底脱敏。全量预编译正则且严格 O(n)，杜绝 ReDoS。 */
-fun redactSecrets(text: String): String {
-    if (text.isEmpty()) return text
-    return text
+private val SENSITIVE_FIELD_NAMES: Set<String> = setOf(
+    "authorization",
+    "apikey",
+    "api_key",
+    "api-key",
+    "accesstoken",
+    "access_token",
+    "access-token",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+)
+
+private val AUTH_SCHEME_PREFIXES: List<String> = listOf("bearer", "token", "basic")
+
+private fun isSensitiveKeyWordChar(ch: Char): Boolean =
+    ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-'
+
+private fun isWhitespaceChar(ch: Char): Boolean =
+    ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+
+private fun matchAuthSchemePrefixLength(text: String, start: Int): Int {
+    val n = text.length
+    for (scheme in AUTH_SCHEME_PREFIXES) {
+        val len = scheme.length
+        if (start + len < n &&
+            text.regionMatches(start, scheme, 0, len, ignoreCase = true) &&
+            (text[start + len] == ' ' || text[start + len] == '\t')
+        ) {
+            var p = start + len
+            while (p < n && (text[p] == ' ' || text[p] == '\t')) p += 1
+            return p - start
+        }
+    }
+    return 0
+}
+
+/**
+ * R3-FINAL-P2-03：纯线性 O(n) 扫描器，完整替换 JSON/嵌套转义/单引号敏感字段的值（含空格、逗号、&、分号、转义引号等），
+ * 杜绝正则在分隔符处早停漏出后缀；同时返回 `hadAmbiguousBoundary` 标识是否遇到未闭合引号等无法确认边界的敏感值。
+ */
+internal data class RedactionReport(
+    val text: String,
+    val hadAmbiguousBoundary: Boolean,
+)
+
+private fun redactQuotedSensitiveFieldValues(text: String): RedactionReport {
+    val n = text.length
+    if (n == 0) return RedactionReport(text, false)
+    val out = StringBuilder(n)
+    var i = 0
+    var hadAmbiguous = false
+    while (i < n) {
+        val quoteStart = i
+        var p = i
+        var keyQuote = ""
+        if (p + 1 < n && text[p] == '\\' && (text[p + 1] == '"' || text[p + 1] == '\'')) {
+            keyQuote = text.substring(p, p + 2)
+            p += 2
+        } else if (text[p] == '"' || text[p] == '\'') {
+            keyQuote = text[p].toString()
+            p += 1
+        } else if (p > 0 && isSensitiveKeyWordChar(text[p - 1])) {
+            out.append(text[i])
+            i += 1
+            continue
+        }
+
+        val keyStart = p
+        while (p < n && (text[p] in 'a'..'z' || text[p] in 'A'..'Z' || text[p] == '_' || text[p] == '-')) {
+            p += 1
+        }
+        val keyLen = p - keyStart
+        // 先行的完整 Key 脱敏可能已把同名字段（如 token）替换成掩码。
+        val maskedField = keyLen == 0 && text.startsWith("****", p)
+        if (maskedField) p += 4
+        val matchedKey = maskedField ||
+            (keyLen in 3..13 && text.substring(keyStart, p).lowercase() in SENSITIVE_FIELD_NAMES)
+        if (!matchedKey) {
+            out.append(text[i])
+            i += 1
+            continue
+        }
+
+        if (keyQuote.isNotEmpty()) {
+            // 多层转义字段名（如 \\\"pwd\\\"）的右引号不再是单层 \"。
+            // 无法确定值边界时舍弃剩余诊断，不能漏给只识别单词的正则。
+            if (keyQuote.length == 2 && text.startsWith("\\\\", p)) {
+                out.append("****")
+                return RedactionReport(out.toString(), true)
+            }
+            if (!text.startsWith(keyQuote, p)) {
+                out.append(text[i])
+                i += 1
+                continue
+            }
+            p += keyQuote.length
+        } else if (p < n && isSensitiveKeyWordChar(text[p])) {
+            out.append(text[i])
+            i += 1
+            continue
+        }
+
+        while (p < n && isWhitespaceChar(text[p])) p += 1
+        if (p >= n || (text[p] != ':' && text[p] != '=')) {
+            out.append(text[i])
+            i += 1
+            continue
+        }
+        p += 1
+        while (p < n && isWhitespaceChar(text[p])) p += 1
+        // 诊断头可采用 Authorization: Bearer "..."，方案名在引号或容器外。
+        // 完整 Key 预先脱敏时方案名也可能已经变成 ****。
+        if (text.startsWith("****", p) && p + 4 < n && isWhitespaceChar(text[p + 4])) {
+            p += 4
+            while (p < n && isWhitespaceChar(text[p])) p += 1
+        } else {
+            p += matchAuthSchemePrefixLength(text, p)
+        }
+        if (p >= n) {
+            out.append(text, quoteStart, n)
+            i = n
+            break
+        }
+
+        if (text.startsWith("\\\\", p)) {
+            out.append(text, quoteStart, p).append("****")
+            return RedactionReport(out.toString(), true)
+        }
+
+        // Case 1: 嵌套转义引号 \"...\" 或 \'...\'
+        if (p + 1 < n && text[p] == '\\' && (text[p + 1] == '"' || text[p + 1] == '\'')) {
+            val q = text[p + 1]
+            val valStart = p + 2
+            val authPrefixLen = matchAuthSchemePrefixLength(text, valStart)
+            out.append(text, quoteStart, valStart + authPrefixLen)
+            var j = valStart + authPrefixLen
+            var closed = false
+            while (j < n) {
+                val ch = text[j]
+                if (ch == '\\') {
+                    var k = j
+                    while (k < n && text[k] == '\\') k += 1
+                    val bsCount = k - j
+                    if (k < n && text[k] == q) {
+                        if (bsCount == 1) {
+                            out.append("****\\").append(q)
+                            i = k + 1
+                            closed = true
+                            break
+                        } else if (bsCount % 2 == 1) {
+                            // 嵌套字符串内部转义引号（例如 \\\"）：仍在值内部，继续扫描。
+                            j = k + 1
+                        } else {
+                            // 偶数个反斜线后紧跟原始外层引号：内层值边界无法闭合，fail-closed 掩码至外层引号前并标歧义。
+                            out.append("****")
+                            hadAmbiguous = true
+                            i = k
+                            closed = true
+                            break
+                        }
+                    } else {
+                        j = k
+                    }
+                } else if (ch == q) {
+                    // 未转义的外层原始引号：内层敏感值未闭合，fail-closed 掩码至外层引号前并标歧义。
+                    out.append("****")
+                    hadAmbiguous = true
+                    i = j
+                    closed = true
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if (!closed) {
+                out.append("****")
+                hadAmbiguous = true
+                i = n
+            }
+            continue
+        }
+
+        // Case 2: 标准双引号 "..." 或单引号 '...'
+        if (text[p] == '"' || text[p] == '\'') {
+            val q = text[p]
+            val valStart = p + 1
+            val authPrefixLen = matchAuthSchemePrefixLength(text, valStart)
+            out.append(text, quoteStart, valStart + authPrefixLen)
+            var j = valStart + authPrefixLen
+            var closed = false
+            while (j < n) {
+                val ch = text[j]
+                if (ch == '\\') {
+                    if (j + 1 >= n) {
+                        break
+                    }
+                    j += 2
+                } else if (ch == q) {
+                    out.append("****").append(q)
+                    i = j + 1
+                    closed = true
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if (!closed) {
+                out.append("****")
+                hadAmbiguous = true
+                i = n
+            }
+            continue
+        }
+
+        // Case 3: JSON 对象或数组值（例如 "password": ["part1", "part2"]）
+        if (text[p] == '{' || text[p] == '[') {
+            out.append(text, quoteStart, p)
+            var j = p + 1
+            // 同时核对括号类型与引号，避免将字符串内的 ] / } 当作容器结束。
+            // 超过诊断允许的嵌套深度时保守退回固定文案，不递归也不按输入长度建栈。
+            val expected = CharArray(64)
+            expected[0] = if (text[p] == '[') ']' else '}'
+            var depth = 1
+            var quote: Char? = null
+            while (j < n && depth > 0) {
+                val ch = text[j++]
+                if (quote != null) {
+                    if (ch == '\\' && j < n) j++
+                    else if (ch == quote) quote = null
+                } else {
+                    when (ch) {
+                        '"', '\'' -> quote = ch
+                        '{', '[' -> {
+                            if (depth == expected.size) break
+                            expected[depth++] = if (ch == '[') ']' else '}'
+                        }
+                        '}', ']' -> {
+                            if (expected[depth - 1] != ch) break
+                            depth--
+                        }
+                        '\\' -> break // 容器外层还有转义，无法按原始 JSON 确认边界
+                    }
+                }
+            }
+            out.append("\"****\"")
+            if (depth != 0) return RedactionReport(out.toString(), true)
+            i = j
+            continue
+        }
+
+        // 未加引号的简单值留给后续正则处理
+        out.append(text[i])
+        i += 1
+    }
+    return RedactionReport(out.toString(), hadAmbiguous)
+}
+
+/** 内部带边界诊断的脱敏入口：供 [DeepSeekClient.httpError] 在敏感字段边界无法确认时退回纯固定状态文案。 */
+internal fun redactSecretsWithReport(text: String): RedactionReport {
+    if (text.isEmpty()) return RedactionReport(text, false)
+    val quotedReport = redactQuotedSensitiveFieldValues(text)
+    val cleaned = quotedReport.text
         .replace(SECRET_URL_TOKEN_REGEX) { redactUrlToken(it.value) }
         .replace(SECRET_SK_REGEX, "sk-****")
         .replace(SECRET_AUTH_BEARER_REGEX, "Authorization: Bearer ****")
         .replace(SECRET_BEARER_REGEX, "Bearer ****")
-        // 兼容 JSON 带引号/转义引号/单引号键名：`"api_key": "..."` / `\"token\": \"...\"` / `'secret': '...'`。
+        // 兼容非引号形式与 query 参数：token=abc / api_key=xyz / ?password=...
         .replace(SECRET_KEY_VALUE_REGEX, "$1****")
-        // query 裸 key 参数：`?key=...` / `&token=...` / `&amp;apikey=...`。
         .replace(SECRET_QUERY_REGEX, "$1=****")
+    return RedactionReport(cleaned, quotedReport.hadAmbiguousBoundary)
 }
+
+/** 错误信息、日志中再次兜底脱敏。全量线性扫描 + 预编译正则，严格 O(n) 杜绝 ReDoS 与后缀残留。 */
+fun redactSecrets(text: String): String = redactSecretsWithReport(text).text

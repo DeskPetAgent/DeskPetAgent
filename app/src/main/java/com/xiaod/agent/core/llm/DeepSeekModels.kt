@@ -1,5 +1,6 @@
 package com.xiaod.agent.core.llm
 
+import com.xiaod.agent.core.cua.VisionStreamRuntimeRegistry
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -38,6 +39,8 @@ sealed interface LlmContentPart {
         val mimeType: String,
         val base64Data: String,
         val detail: String = "low",
+        /** 本地授权标记，禁止写入 JSON 或诊断文本。 */
+        val egressEpoch: Long = VisionStreamRuntimeRegistry.imageEgressEpoch(),
     ) : LlmContentPart {
         override fun toString(): String =
             "ImageDataUrl(mimeType=$mimeType, detail=$detail, base64Data=***)"

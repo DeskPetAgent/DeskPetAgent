@@ -172,14 +172,17 @@ class MainActivity : ComponentActivity() {
                         // 用户显式授权成功 → 解除隐私阻断；投屏流仅在本机做变化检测，外发图仍只走窗口级核验帧。
                         VisionStreamRuntimeRegistry.unblockImageEgressByExplicitUserOptIn()
                         // 授权 Intent 仅经进程内单次交接盒交给专属前台服务（先 startForeground 后 getMediaProjection）。
-                        ScreenVisionStreamService.startWithToken(
+                        val accepted = ScreenVisionStreamService.startWithToken(
                             applicationContext,
                             result.resultCode,
                             data,
                             AppGraph.prefs.cuaVisionStreamIntervalMs,
                         )
                         cuaVisionConfig = readCuaVisionConfig()
-                        toast("已授予高速画面流权限：仅在本机做变化检测，外发图仍只取窗口级核验帧")
+                        toast(
+                            if (accepted) "正在启动高速画面流，实际状态请查看画面流卡片"
+                            else "未能启动高速画面流，请查看画面流卡片",
+                        )
                     } else {
                         // 用户拒绝录屏授权：不默默改走无障碍继续截屏外发！置隐私阻断并切纯文本树（0 截图外发）。
                         AppGraph.prefs.cuaVisionCaptureChannel = CuaVisionCaptureChannel.ACCESSIBILITY_WINDOW

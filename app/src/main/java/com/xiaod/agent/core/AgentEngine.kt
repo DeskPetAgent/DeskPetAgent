@@ -2,6 +2,9 @@ package com.xiaod.agent.core
 
 import android.content.Context
 import android.os.Process
+import com.xiaod.agent.core.cua.CuaConfirmationRegistry
+import com.xiaod.agent.core.cua.CuaTaskRecoveryPolicy
+import com.xiaod.agent.core.cua.UncertainRecoveryRouting
 import com.xiaod.agent.core.engine.SimulatedAgentExecutor
 import com.xiaod.agent.core.llm.DeepSeekAgentExecutor
 import com.xiaod.agent.core.llm.DeepSeekTestResult
@@ -806,36 +809,25 @@ class AgentEngine(
                     try {
                         // R2 P2-1：仓库层在会拒绝的分支已写具体原因系统事件与中文气泡并 refresh；此处不再叠加第二条泛化失败气泡，
                         // 失败反馈统一由外层唯一一次 onResult(false) 触发 UI Toast。
+                        // 必须在写卡片和台账之前读取移交记录。读失败时保留待核对状态，仍可手动中止。
+                        val route = if (verifiedSucceeded && source.allowsConfirmation &&
+                            taskId != null && confirmationId != null
+                        ) {
+                            prepareRecoveryRoute(taskId, confirmationId)
+                        } else {
+                            null
+                        }
                         appliedResult = repository.resolveUncertainAction(
                             taskId = taskId,
                             confirmationId = confirmationId,
                             verifiedSucceeded = verifiedSucceeded,
                             source = source,
                         )
-                        if (appliedResult && verifiedSucceeded && taskId != null) {
+                        if (appliedResult && route != null && taskId != null) {
                             val task = repository.getTask(taskId)
                             if (task != null && !task.phase.isTerminal) {
-                                // R3 P2-2：路由判据与恢复链对齐为宽判据（CuaTaskMarker/managesTask、cua_ 前缀核对卡 stepId、
-                                // 主对话 operate_phone 已移交记录任一命中即 CUA 来源），由纯策略 UncertainRecoveryRouting 裁决。
-                                // CUA 来源任务绝不进入游标已清空的 launchConfirmedTool（会报「工具调用游标异常」）或模拟器假完成。
-                                val confirmation = confirmationId?.let { repository.getConfirmation(it) }
-                                val cuaMarkerTask = isCuaTask(task)
-                                val cardStepIdIsCua = com.xiaod.agent.core.cua.CuaConfirmationRegistry.isCuaStepId(confirmation?.stepId)
-                                val hasHandoverRecord = if (cuaMarkerTask || cardStepIdIsCua) {
-                                    false
-                                } else {
-                                    hasPhoneControlHandoverRecord(taskId)
-                                }
-                                val session = llm.session(taskId)
-                                val route = com.xiaod.agent.core.cua.UncertainRecoveryRouting.decide(
-                                    isCuaMarkerTask = cuaMarkerTask,
-                                    cardStepIdIsCua = cardStepIdIsCua,
-                                    hasHandoverRecord = hasHandoverRecord,
-                                    deepSeekSession = session?.mode == LlmMode.DEEPSEEK,
-                                    hasConfirmation = confirmation != null,
-                                )
                                 when (route) {
-                                    com.xiaod.agent.core.cua.UncertainRecoveryRouting.Route.CUA_HONEST_CLOSE -> {
+                                    UncertainRecoveryRouting.Route.CUA_HONEST_CLOSE -> {
                                         cuaOrchestrator?.stopTask(taskId)
                                         repository.cancelTask(
                                             taskId,
@@ -844,7 +836,9 @@ class AgentEngine(
                                         )
                                     }
 
-                                    com.xiaod.agent.core.cua.UncertainRecoveryRouting.Route.DEEPSEEK_CONFIRMED_TOOL -> {
+                                    UncertainRecoveryRouting.Route.DEEPSEEK_CONFIRMED_TOOL -> {
+                                        // 必须使用落库后的 CONFIRMED 卡，不能把预读的 PENDING 卡传给执行器。
+                                        val confirmation = confirmationId?.let { repository.getConfirmation(it) }
                                         if (confirmation != null) {
                                             deepSeek.launchConfirmedTool(taskId, confirmation)
                                         } else {
@@ -853,12 +847,12 @@ class AgentEngine(
                                         ensureTaskService()
                                     }
 
-                                    com.xiaod.agent.core.cua.UncertainRecoveryRouting.Route.DEEPSEEK_START -> {
+                                    UncertainRecoveryRouting.Route.DEEPSEEK_START -> {
                                         deepSeek.start(taskId)
                                         ensureTaskService()
                                     }
 
-                                    com.xiaod.agent.core.cua.UncertainRecoveryRouting.Route.SIMULATED_START -> {
+                                    UncertainRecoveryRouting.Route.SIMULATED_START -> {
                                         executor.start(taskId)
                                         ensureTaskService()
                                     }
@@ -891,19 +885,24 @@ class AgentEngine(
         }
     }
 
-    /**
-     * R3 P2-2：主对话 `operate_phone` 已移交记录判定（最后一条 user 之后的 tool 结果含 `dispatched_to_cua`）。
-     * 移交时 `clearPendingTools` 已清空工具游标，进程重启后标题/步骤也可能不命中 CUA 标记，必须靠该持久化记录识别 CUA 来源。
-     */
-    private suspend fun hasPhoneControlHandoverRecord(taskId: String): Boolean {
-        val activeMessages = try {
-            llm.activeMessages(taskId)
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            throw ce
-        } catch (_: Exception) {
-            return false
-        }
-        return com.xiaod.agent.core.cua.CuaTaskRecoveryPolicy.hasDispatchedPhoneControlSinceLastUser(activeMessages)
+    /** 只读预判。移交查询异常应传给外层，绝不能按没有移交记录放行普通执行器。 */
+    private suspend fun prepareRecoveryRoute(taskId: String, confirmationId: String): UncertainRecoveryRouting.Route? {
+        val task = repository.getTask(taskId) ?: return null
+        if (task.phase != TaskPhase.WAITING_CONFIRMATION && task.phase != TaskPhase.INTERRUPTED_VERIFYING) return null
+        if (task.activeConfirmationId != confirmationId) return null
+        val card = repository.getConfirmation(confirmationId) ?: return null
+        if (card.taskId != taskId || !card.isPending) return null
+        val cuaStep = CuaConfirmationRegistry.isCuaStepId(card.stepId)
+        val cuaTask = !cuaStep && isCuaTask(task)
+        val handover = !cuaStep && !cuaTask &&
+            CuaTaskRecoveryPolicy.hasDispatchedPhoneControlSinceLastUser(llm.activeMessages(taskId))
+        return UncertainRecoveryRouting.decide(
+            isCuaMarkerTask = cuaTask,
+            cardStepIdIsCua = cuaStep,
+            hasHandoverRecord = handover,
+            deepSeekSession = !cuaStep && !cuaTask && !handover && llm.session(taskId)?.mode == LlmMode.DEEPSEEK,
+            hasConfirmation = true,
+        )
     }
 
     /**
@@ -928,7 +927,13 @@ class AgentEngine(
                 return@launch
             }
             if (action == TaskAction.CONFIRM && !source.allowsConfirmation) {
-                repository.logSystem("安全拦截：确认动作仅支持手动点击，已拒绝来自${source.label}的自动确认")
+                try {
+                    repository.logSystem("安全拦截：确认动作仅支持手动点击，已拒绝来自${source.label}的自动确认")
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    android.util.Log.w("XiaoDAgent", "Failed to record rejected non-manual confirmation")
+                }
                 onResult?.invoke(false)
                 return@launch
             }

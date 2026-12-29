@@ -31,11 +31,11 @@ import com.xiaod.agent.R
 import com.xiaod.agent.core.cua.CuaStreamPolicy
 import com.xiaod.agent.core.cua.CuaStreamRuntimeHandle
 import com.xiaod.agent.core.cua.CuaVisionStreamTuning
-import com.xiaod.agent.core.cua.DeferredReleaseScheduler
 import com.xiaod.agent.core.cua.STREAM_NOTIFICATION_STOP_REASON
 import com.xiaod.agent.core.cua.ScreenVisionStreamSessionGuard
 import com.xiaod.agent.core.cua.StreamCallbackIdentityGuard
 import com.xiaod.agent.core.cua.StreamFrameMeta
+import com.xiaod.agent.core.cua.StreamSessionDisplayPublisher
 import com.xiaod.agent.core.cua.VisionStreamRuntimeRegistry
 import com.xiaod.agent.core.cua.handleScreenVisionStreamNotificationStop
 import com.xiaod.agent.ui.MainActivity
@@ -59,6 +59,8 @@ object MediaProjectionTokenHandoff {
         val data: Intent,
         val offerSeq: Long,
         val offeredAtElapsedMs: Long,
+        val offeredAtEmergencyStopGen: Long = 0L,
+        val offeredAtEgressEpoch: Long = 0L,
     )
 
     /** 未取走令牌的最长有效驻留时间（毫秒）：超过后 [take]/[takeEntry]/[hasPendingToken] 一律视作无效。 */
@@ -71,23 +73,29 @@ object MediaProjectionTokenHandoff {
     @Volatile
     internal var clockElapsedMs: () -> Long = { SystemClock.elapsedRealtime() }
 
-    /** 签发新令牌并返回单调递增的归属序号；每次用户显式授权调用一次。 */
-    fun offer(resultCode: Int, data: Intent): Long {
-        val seq = seqGenerator.incrementAndGet()
-        pending.set(Entry(resultCode, data, seq, clockElapsedMs()))
-        return seq
-    }
+    /** 签发新令牌并返回单调递增的归属序号；每次用户显式授权调用一次，同时记录当前显式急停代次。 */
+    fun offer(resultCode: Int, data: Intent): Long = offerEntry(resultCode, data).offerSeq
 
-    /** 取出并移除；不存在或已过期返回 null（过期条目自动作废）。 */
+    internal fun offerEntry(resultCode: Int, data: Intent): Entry =
+        VisionStreamRuntimeRegistry.issueProjectionToken { stopGen, epoch ->
+            Entry(resultCode, data, seqGenerator.incrementAndGet(), clockElapsedMs(), stopGen, epoch).also(pending::set)
+        }
+
+    internal fun reportDispatchFailure(entry: Entry, message: String): Boolean =
+        VisionStreamRuntimeRegistry.reportStartFailureIfCurrent(
+            message, entry.offeredAtEmergencyStopGen, entry.offeredAtEgressEpoch,
+        ) { pending.compareAndSet(entry, null) }
+
+    /** 取出并移除；不存在、已过期或已被显式急停作废返回 null。 */
     fun take(): Pair<Int, Intent>? {
         val entry = takeEntry() ?: return null
         return entry.resultCode to entry.data
     }
 
-    /** 取出并移除带归属序号的完整条目；不存在或已过期返回 null。 */
+    /** 取出并移除带归属序号与急停代次的完整条目；不存在、已过期或已被显式急停作废返回 null。 */
     fun takeEntry(): Entry? {
         val entry = pending.getAndSet(null) ?: return null
-        if (isExpired(entry)) return null
+        if (isInvalidated(entry)) return null
         return entry
     }
 
@@ -119,11 +127,16 @@ object MediaProjectionTokenHandoff {
 
     fun hasPendingToken(): Boolean {
         val entry = pending.get() ?: return false
-        return !isExpired(entry)
+        return !isInvalidated(entry)
     }
 
     private fun isExpired(entry: Entry): Boolean =
         clockElapsedMs() - entry.offeredAtElapsedMs > TOKEN_TTL_MS
+
+    private fun isInvalidated(entry: Entry): Boolean =
+        isExpired(entry) ||
+            entry.offeredAtEmergencyStopGen != VisionStreamRuntimeRegistry.emergencyStopGeneration() ||
+            entry.offeredAtEgressEpoch != VisionStreamRuntimeRegistry.imageEgressEpoch()
 }
 
 /**
@@ -148,14 +161,39 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
     private var sessionGuard = ScreenVisionStreamSessionGuard()
 
     private val destroyed = AtomicBoolean(false)
-    private val androidTeardownDone = AtomicBoolean(false)
     private val intakePaused = AtomicBoolean(true)
     private val lastAcceptedFrameAtMs = AtomicLong(-1L)
 
     /** R3 P2-4：本会话启动时消费的令牌归属序号（本地异常停流只清 `offerSeq < sessionStartOfferSeq + 1` 的旧残留）。 */
     @Volatile
     private var sessionStartOfferSeq: Long = 0L
+
+    /** R3-FINAL-P2-01：本会话令牌签发时的显式急停代次（用于识别已领取尚未注册窗口内的急停）。 */
+    @Volatile
+    private var sessionStartEmergencyGen: Long = 0L
     private val captureLock = Any()
+    private var sessionStartEgressEpoch = VisionStreamRuntimeRegistry.imageEgressEpoch()
+    private var latestStartId = 0
+    private var sessionStarting = false
+    private var sessionHandle: CuaStreamRuntimeHandle = handleFor(sessionGuard)
+
+    // 同一 Service 可以承载多次授权。Registry 锁外停止旧句柄时不能再按当前会话寻址。
+    private fun handleFor(guard: ScreenVisionStreamSessionGuard) = object : CuaStreamRuntimeHandle {
+        override fun isStreamSessionActive() =
+            guard === sessionGuard && this@ScreenVisionStreamService.isStreamSessionActive()
+
+        override fun latestStreamFrameMeta() = synchronized(captureLock) {
+            if (guard === sessionGuard) this@ScreenVisionStreamService.latestStreamFrameMeta() else null
+        }
+
+        override fun clearStreamFramesNow(reason: String) {
+            synchronized(captureLock) {
+                if (guard === sessionGuard) this@ScreenVisionStreamService.clearStreamFramesNow(reason)
+            }
+        }
+
+        override fun stopStreamAndReleaseProjection(reason: String) = stopSessionForGuard(guard, reason)
+    }
     private val resizeSuccessSeq = AtomicLong(0L)
 
     /** 本机元数据清理代次：clear / 暂停 / resize 递增后，在途帧算完的 dHash 元数据不得回写覆盖清空状态。 */
@@ -218,76 +256,82 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
     private var registeredCallback: MediaProjection.Callback? = null
 
     /**
-     * R2 P2-2 会话身份守卫：闭包捕获本会话的 `expectedGuard` 与 `expectedProjection`，
-     * 三者身份与当前字段严格一致（`===`）且未终态才处理；跨会话迟到回调直接忽略（不改变任何状态）。
+     * R2 P2-2 + R3-FINAL-P2-02 会话身份守卫：在统一 [captureLock] 内核验本会话的 `expectedGuard` 与 `expectedProjection`，
+     * 身份与当前字段严格引用相等（`===`）且未终态才处理；跨会话迟到回调直接忽略（不改变任何状态）。
      */
     private fun shouldIgnoreSessionCallback(
         expectedGuard: ScreenVisionStreamSessionGuard,
         expectedProjection: MediaProjection,
-    ): Boolean = StreamCallbackIdentityGuard.shouldIgnore(
-        destroyed = destroyed.get(),
-        currentGuard = sessionGuard,
-        callbackGuard = expectedGuard,
-        currentProjection = mediaProjection,
-        callbackProjection = expectedProjection,
-        currentGuardStopped = sessionGuard.isTerminalStopped(),
-    )
+    ): Boolean = synchronized(captureLock) {
+        StreamCallbackIdentityGuard.shouldIgnore(
+            destroyed = destroyed.get(),
+            currentGuard = sessionGuard,
+            callbackGuard = expectedGuard,
+            currentProjection = mediaProjection,
+            callbackProjection = expectedProjection,
+            currentGuardStopped = sessionGuard.isTerminalStopped(),
+        )
+    }
 
     private fun createMediaProjectionCallback(
         expectedGuard: ScreenVisionStreamSessionGuard,
         expectedProjection: MediaProjection,
     ): MediaProjection.Callback = object : MediaProjection.Callback() {
         override fun onStop() {
-            // R2 P2-2：同时拦截「自身主动停服的迟到回调」与「重授权前旧会话排队中的迟到回调」（后者旧 guard/旧 projection 与当前字段不等）。
-            if (shouldIgnoreSessionCallback(expectedGuard, expectedProjection)) {
+            // R2 P2-2 + R3-FINAL-P2-02：在 captureLock 同一同步边界内核验会话身份并立即标记终态，
+            // 阻断并发初始化把新创建的 reader/display 写回共享字段，且旧会话迟到回调绝不误停重授权的新流。
+            val revokedEpoch = synchronized(captureLock) {
+                if (StreamCallbackIdentityGuard.shouldIgnore(
+                        destroyed = destroyed.get(),
+                        currentGuard = sessionGuard,
+                        callbackGuard = expectedGuard,
+                        currentProjection = mediaProjection,
+                        callbackProjection = expectedProjection,
+                        currentGuardStopped = sessionGuard.isTerminalStopped(),
+                    )
+                ) {
+                    null
+                } else {
+                    expectedGuard.stop()
+                    sessionStartEgressEpoch
+                }
+            }
+            if (revokedEpoch == null) {
                 Log.i(TAG, "ignore stale onStop from non-current session callback")
                 return
             }
             Log.i(TAG, "MediaProjection onStop from system/user: setting privacy block")
-            VisionStreamRuntimeRegistry.blockImageEgressForUserRevocation(
+            VisionStreamRuntimeRegistry.revokeImageEgress(
                 "屏幕共享已停止：已暂停一切截图外发（仅使用纯文本树），重新授权或显式开启窗口视觉后恢复",
+                expectedEpoch = revokedEpoch,
             )
-            // 若服务尚未注册进 Registry（启动早期），本地同样确保释放。
-            stopStreamAndReleaseProjection("系统收回了屏幕共享，已停止高速画面流并暂停图像外发")
+            // 若服务尚未注册进 Registry（启动早期），按同一会话身份确保释放，绝不跨代误停新会话。
+            stopSessionForGuard(expectedGuard, "系统收回了屏幕共享，已停止高速画面流并暂停图像外发")
         }
 
         override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
-            if (shouldIgnoreSessionCallback(expectedGuard, expectedProjection)) return
-            contentVisible = isVisible
-            expectedGuard.onContentVisibilityChanged(isVisible)
-            metaClearEpoch.incrementAndGet()
-            latestLocalMeta = null
-            lastAcceptedDHash = null
-            lastAcceptedFrameAtMs.set(-1L)
-            if (!isVisible) {
-                // 内容不可见：暂停取帧但保留会话与 FGS（系统共享图标仍在），sessionActive=true 保证「停止画面流」按钮常显（P2-4）。
-                intakePaused.set(true)
-                VisionStreamRuntimeRegistry.publishStatus(
-                    message = "共享画面暂时不可见，已暂停本机取帧（共享会话仍在，可点「停止画面流」彻底结束）",
-                    running = false,
-                    sessionActive = isProjectionSessionAlive(),
-                    intervalMs = streamIntervalMs,
-                )
-            } else {
-                val canIntake = expectedGuard.canDeliverFrames()
-                intakePaused.set(!canIntake)
-                VisionStreamRuntimeRegistry.publishStatus(
-                    message = if (canIntake) runningStatusMessage() else "共享会话恢复中…",
-                    running = isStreamSessionActive(),
-                    sessionActive = isProjectionSessionAlive(),
-                    intervalMs = streamIntervalMs,
-                )
+            synchronized(captureLock) {
+                if (shouldIgnoreSessionCallback(expectedGuard, expectedProjection)) return
+                contentVisible = isVisible
+                expectedGuard.onContentVisibilityChanged(isVisible)
+                invalidateMetaLocked()
+                intakePaused.set(!isVisible || !expectedGuard.canDeliverFrames())
+                publishCurrentStatus(if (isVisible) runningStatusMessage() else HIDDEN_MESSAGE)
             }
         }
 
         override fun onCapturedContentResize(width: Int, height: Int) {
-            if (shouldIgnoreSessionCallback(expectedGuard, expectedProjection)) return
-            if (width <= 0 || height <= 0) {
-                Log.w(TAG, "onCapturedContentResize invalid size ${width}x$height, stopping stream")
-                stopStreamAndReleaseProjection("共享画面尺寸异常，高速画面流已安全停止")
-                return
+            synchronized(captureLock) {
+                if (shouldIgnoreSessionCallback(expectedGuard, expectedProjection)) return
+                if (width > 0 && height > 0) {
+                    if (!expectedGuard.deferInitialResize(width, height)) {
+                        scheduleResizeRebuild(width, height)
+                    }
+                    return
+                }
             }
-            scheduleResizeRebuild(width, height)
+            Log.w(TAG, "onCapturedContentResize invalid size ${width}x$height, stopping stream")
+            stopSessionForGuard(expectedGuard, "共享画面尺寸异常，高速画面流已安全停止")
         }
     }
 
@@ -305,6 +349,7 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        synchronized(captureLock) { latestStartId = startId }
         if (intent?.action == ACTION_STOP) {
             // P1-1：前台服务通知栏「停止画面流」与 App 内停止按钮行为一致——先置隐私阻断（持久化+代次推进）再停流。
             // R3 P2-4：通知栏停止属用户显式意图，可显式全清未消费的旧授权令牌。
@@ -323,14 +368,18 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
             val freshToken = MediaProjectionTokenHandoff.takeEntry()
             if (freshToken != null) {
                 Log.i(TAG, "re-auth token received in active session state=${sessionGuard.currentState()}: restarting session cleanly")
-                sessionStartOfferSeq = freshToken.offerSeq
                 teardownOldSessionForRestart()
+                bindAuthorization(freshToken)
                 // 重启后沿用本次请求的间隔
                 streamIntervalMs = CuaVisionStreamTuning.clampIntervalMs(requestedInterval)
-                return startSessionWithToken(freshToken.resultCode, freshToken.data)
+                return startSessionWithToken(
+                    freshToken.resultCode,
+                    freshToken.data,
+                    freshToken.offeredAtEmergencyStopGen,
+                )
             }
             if (sessionGuard.isTerminalStopped()) {
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             // 无新令牌的重复启动指令：只更新节流间隔并如实发布当前会话状态（绝不清令牌、不重复 getMediaProjection）。
@@ -340,23 +389,46 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
 
         val tokenPayload = MediaProjectionTokenHandoff.takeEntry()
         if (tokenPayload == null) {
-            // 冷启动/进程重建无有效令牌：保持未授权待机并直接停服，绝不弹窗或调用 getMediaProjection。
+            // 冷启动/进程重建无有效令牌（或已被急停作废）：保持未授权待机并直接停服，绝不弹窗或调用 getMediaProjection。
             VisionStreamRuntimeRegistry.publishStatus(
                 message = "高速画面流未授权（待机）",
                 running = false,
                 sessionActive = false,
                 intervalMs = streamIntervalMs,
             )
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
-        sessionStartOfferSeq = tokenPayload.offerSeq
-        return startSessionWithToken(tokenPayload.resultCode, tokenPayload.data)
+        bindAuthorization(tokenPayload)
+        return startSessionWithToken(
+            tokenPayload.resultCode,
+            tokenPayload.data,
+            tokenPayload.offeredAtEmergencyStopGen,
+        )
     }
 
-    /** 单次令牌完整启动契约：startForeground(mediaProjection) → 门卫 → 消费令牌 getMediaProjection → registerCallback → createVirtualDisplay。 */
-    private fun startSessionWithToken(resultCode: Int, resultData: Intent): Int {
+    /** 单次令牌完整启动契约：急停代次核验 → startForeground(mediaProjection) → 门卫 → 消费令牌 getMediaProjection → registerCallback → createVirtualDisplay → 原子注册活跃。 */
+    private fun bindAuthorization(token: MediaProjectionTokenHandoff.Entry) {
+        synchronized(captureLock) {
+            sessionStarting = true
+            sessionStartOfferSeq = token.offerSeq
+            sessionStartEmergencyGen = token.offeredAtEmergencyStopGen
+            sessionStartEgressEpoch = token.offeredAtEgressEpoch
+        }
+    }
+
+    private fun startSessionWithToken(
+        resultCode: Int,
+        resultData: Intent,
+        expectedEmergencyStopGen: Long,
+    ): Int {
         var dataRef: Intent? = resultData
+        if (VisionStreamRuntimeRegistry.emergencyStopGeneration() != expectedEmergencyStopGen) {
+            dataRef = null
+            Log.i(TAG, "abort stream startup: token invalidated by emergencyStop before startForeground")
+            stopSelf(latestStartId)
+            return START_NOT_STICKY
+        }
         // 1) 先进入 mediaProjection 类型前台服务，再 getMediaProjection（API 34+ SecurityException 红线）。
         try {
             startForeground(
@@ -367,78 +439,135 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
         } catch (e: Exception) {
             dataRef = null
             Log.w(TAG, "startForeground mediaProjection rejected: ${e.javaClass.simpleName}")
-            VisionStreamRuntimeRegistry.publishStatus(
-                message = "高速画面流前台服务启动被系统拒绝，已保持纯文本或原窗口状态（未解除任何已有隐私阻断）",
-                running = false,
-                sessionActive = false,
-                intervalMs = streamIntervalMs,
-            )
-            stopSelf()
+            stopSessionForGuard(sessionGuard, "高速画面流前台服务启动被系统拒绝，未启动本地变化检测")
             return START_NOT_STICKY
         }
 
-        if (!sessionGuard.onForegroundEntered()) {
+        val activeGuard = synchronized(captureLock) { sessionGuard }
+        if (VisionStreamRuntimeRegistry.emergencyStopGeneration() != expectedEmergencyStopGen) {
             dataRef = null
-            stopStreamAndReleaseProjection("高速画面流状态机异常，已安全停止")
+            stopSessionForGuard(activeGuard, "高速画面流启动前触发安全急停，已作废授权")
             return START_NOT_STICKY
         }
-        if (!sessionGuard.consumeTokenForProjection()) {
+        if (!activeGuard.onForegroundEntered()) {
             dataRef = null
-            stopStreamAndReleaseProjection("高速画面流令牌已被消费，拒绝重复调用 getMediaProjection")
+            stopSessionForGuard(activeGuard, "高速画面流状态机异常，已安全停止")
+            return START_NOT_STICKY
+        }
+        if (!activeGuard.consumeTokenForProjection()) {
+            dataRef = null
+            stopSessionForGuard(activeGuard, "高速画面流令牌已被消费，拒绝重复调用 getMediaProjection")
             return START_NOT_STICKY
         }
 
         try {
             val manager = getSystemService(MediaProjectionManager::class.java)
             val dataForCall = dataRef ?: run {
-                stopStreamAndReleaseProjection("高速画面流令牌缺失，已安全停止")
+                stopSessionForGuard(activeGuard, "高速画面流令牌缺失，已安全停止")
+                return START_NOT_STICKY
+            }
+            if (VisionStreamRuntimeRegistry.emergencyStopGeneration() != expectedEmergencyStopGen) {
+                dataRef = null
+                stopSessionForGuard(activeGuard, "高速画面流获取投影前触发安全急停，已作废授权")
                 return START_NOT_STICKY
             }
             val projection = manager.getMediaProjection(resultCode, dataForCall)
             // 授权 Intent 严格单次使用，用后立即丢弃引用。
             dataRef = null
             if (projection == null) {
-                stopStreamAndReleaseProjection("系统未返回有效 MediaProjection，已停止高速流")
+                stopSessionForGuard(activeGuard, "系统未返回有效 MediaProjection，已停止高速流")
                 return START_NOT_STICKY
             }
-            mediaProjection = projection
+            // 在统一 captureLock 下发布 projection 并注册回调；若期间已急停/停止/销毁，就地释放局部 projection。
+            val projectionPublished = synchronized(captureLock) {
+                val stillAlive = !destroyed.get() &&
+                    sessionGuard === activeGuard &&
+                    !activeGuard.isTerminalStopped() &&
+                    VisionStreamRuntimeRegistry.emergencyStopGeneration() == expectedEmergencyStopGen
+                if (stillAlive) {
+                    mediaProjection = projection
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!projectionPublished) {
+                runCatching { projection.stop() }
+                stopSessionForGuard(activeGuard, "高速画面流启动期间触发安全急停或停止，已释放投影")
+                return START_NOT_STICKY
+            }
 
             // 2) 必须先 registerCallback 再 createVirtualDisplay（API 34+ IllegalStateException 红线）；每个会话独立回调实例绑定当前 guard/projection。
-            val cb = createMediaProjectionCallback(expectedGuard = sessionGuard, expectedProjection = projection)
+            val cb = createMediaProjectionCallback(expectedGuard = activeGuard, expectedProjection = projection)
             projection.registerCallback(cb, streamHandler)
-            registeredCallback = cb
-            if (!sessionGuard.onCallbackRegistered()) {
-                stopStreamAndReleaseProjection("高速画面流回调注册状态异常，已安全停止")
+            val callbackPublished = synchronized(captureLock) {
+                val stillAlive = !destroyed.get() &&
+                    sessionGuard === activeGuard &&
+                    mediaProjection === projection &&
+                    !activeGuard.isTerminalStopped() &&
+                    VisionStreamRuntimeRegistry.emergencyStopGeneration() == expectedEmergencyStopGen
+                if (stillAlive) {
+                    registeredCallback = cb
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!callbackPublished) {
+                runCatching { projection.unregisterCallback(cb) }
+                stopSessionForGuard(activeGuard, "高速画面流回调注册期间触发停止或急停，已释放投影")
+                return START_NOT_STICKY
+            }
+            if (!activeGuard.onCallbackRegistered()) {
+                stopSessionForGuard(activeGuard, "高速画面流回调注册状态异常，已安全停止")
                 return START_NOT_STICKY
             }
 
             val (screenW, screenH) = currentScreenSizePx()
-            captureContentWidth = screenW
-            captureContentHeight = screenH
             createImageReaderAndDisplayLocked(projection, screenW, screenH)
-            if (!sessionGuard.onVirtualDisplayReady()) {
-                stopStreamAndReleaseProjection("高速画面流虚拟显示状态异常，已安全停止")
+            // 与 resize 回调共用 captureLock，首个缓存尺寸不得覆盖稍后到达的新尺寸。
+            val displayReady = synchronized(captureLock) {
+                if (sessionGuard !== activeGuard || virtualDisplay == null || imageReader == null ||
+                    !activeGuard.onVirtualDisplayReady()
+                ) return@synchronized false
+                activeGuard.takeInitialResize()?.let { (width, height) -> scheduleResizeRebuild(width, height) }
+                true
+            }
+            if (!displayReady) {
+                stopSessionForGuard(activeGuard, "高速画面流虚拟显示状态异常，已安全停止")
                 return START_NOT_STICKY
             }
 
             registerScreenOffReceiver()
-            contentVisible = true
-            intakePaused.set(false)
-            lastAcceptedFrameAtMs.set(-1L)
-            lastAcceptedDHash = null
-            lastVisualChangeAtElapsedMs = 0L
-            latestLocalMeta = null
-            VisionStreamRuntimeRegistry.registerActive(
-                handle = this,
-                intervalMs = streamIntervalMs,
-                message = runningStatusMessage(),
-            )
+            val registered = synchronized(captureLock) {
+                if (destroyed.get() || sessionGuard !== activeGuard || activeGuard.isTerminalStopped() ||
+                    mediaProjection !== projection || virtualDisplay == null || imageReader == null
+                ) return@synchronized false
+                // 首次不可见回调可能早于 onVirtualDisplayReady，不能在此强行恢复采样。
+                activeGuard.onContentVisibilityChanged(contentVisible)
+                val running = contentVisible && activeGuard.canDeliverFrames()
+                intakePaused.set(!running)
+                invalidateMetaLocked()
+                VisionStreamRuntimeRegistry.registerActiveIfCurrent(
+                    handle = sessionHandle,
+                    intervalMs = streamIntervalMs,
+                    message = if (running) runningStatusMessage() else HIDDEN_MESSAGE,
+                    expectedEmergencyStopGen = expectedEmergencyStopGen,
+                    expectedEgressEpoch = sessionStartEgressEpoch,
+                    running = running,
+                ).also { if (it) sessionStarting = false }
+            }
+            if (!registered) {
+                Log.i(TAG, "abort stream activation: emergencyStop occurred before registerActive")
+                stopSessionForGuard(activeGuard, "高速画面流启动窗口内触发安全急停，已立即释放")
+                return START_NOT_STICKY
+            }
             Log.i(TAG, "stream session started OK interval=${streamIntervalMs}ms size=${screenW}x$screenH")
             return START_NOT_STICKY
         } catch (e: Exception) {
             dataRef = null
             Log.w(TAG, "stream init failed: ${e.javaClass.simpleName}")
-            stopStreamAndReleaseProjection("高速画面流初始化失败（${e.javaClass.simpleName}），已停止高速流")
+            stopSessionForGuard(activeGuard, "高速画面流初始化失败（${e.javaClass.simpleName}），已停止高速流")
             return START_NOT_STICKY
         }
     }
@@ -463,11 +592,12 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
             contentVisible &&
             !intakePaused.get()
 
-    private fun isProjectionSessionAlive(): Boolean =
+    private fun isProjectionSessionAlive(): Boolean = synchronized(captureLock) {
         !destroyed.get() &&
             !sessionGuard.isTerminalStopped() &&
             mediaProjection != null &&
             virtualDisplay != null
+    }
 
     override fun latestStreamFrameMeta(): StreamFrameMeta? {
         if (!isStreamSessionActive()) return null
@@ -475,32 +605,31 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
         return latestLocalMeta
     }
 
-    override fun clearStreamFramesNow(reason: String) {
+    private fun invalidateMetaLocked() {
         metaClearEpoch.incrementAndGet()
         latestLocalMeta = null
         lastAcceptedDHash = null
         lastAcceptedFrameAtMs.set(-1L)
-        VisionStreamRuntimeRegistry.publishStatus(
-            message = reason,
-            running = isStreamSessionActive(),
-            sessionActive = isProjectionSessionAlive(),
-            intervalMs = streamIntervalMs,
-        )
+    }
+
+    override fun clearStreamFramesNow(reason: String) {
+        synchronized(captureLock) {
+            invalidateMetaLocked()
+            publishCurrentStatus(reason)
+        }
     }
 
     override fun stopStreamAndReleaseProjection(reason: String) {
-        // R3 P2-4：本地停流（息屏、非法尺寸、resize 失败、系统收回等）只允许清「本局已消费序号及更早」的旧残留令牌，
-        // 绝不清掉用户刚重新授权、序号更大的新令牌（此前无归属 clear() 会抹掉新令牌致「授权成功但流没启动」）。
-        MediaProjectionTokenHandoff.clearBefore(sessionStartOfferSeq + 1)
-        Log.i(TAG, "stopStreamAndReleaseProjection: $reason")
-        cancelPendingResize()
-        intakePaused.set(true)
-        metaClearEpoch.incrementAndGet()
-        latestLocalMeta = null
-        lastAcceptedDHash = null
-        sessionGuard.stop()
-        teardownResources(reason)
-        stopSelf()
+        val currentGuard = synchronized(captureLock) { sessionGuard }
+        stopSessionForGuard(currentGuard, reason)
+    }
+
+    /**
+     * 按会话身份幂等停流与释放：仅当 [expectedGuard] 仍是当前会话门卫时才修改共享字段、摘取对象并停服，
+     * 杜绝旧会话回调或初始化失败分支跨代破坏已重授权的新会话（R3-FINAL-P2-02）。
+     */
+    private fun stopSessionForGuard(expectedGuard: ScreenVisionStreamSessionGuard, reason: String) {
+        teardownResources(reason, expectedGuard)
     }
 
     // —— 内部实现 ——
@@ -516,7 +645,8 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
 
     private fun publishCurrentStatus(prefix: String) {
         VisionStreamRuntimeRegistry.publishStatus(
-            message = "$prefix（模型图仍只取窗口核验帧）",
+            owner = sessionHandle,
+            message = prefix,
             running = isStreamSessionActive(),
             sessionActive = isProjectionSessionAlive(),
             intervalMs = streamIntervalMs,
@@ -529,46 +659,85 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
         return CuaVisionStreamTuning.clampIntervalMs(raw)
     }
 
-    @Synchronized
+    /**
+     * R3-FINAL-P2-02：统一使用 [captureLock] 作为会话归属、对象发布与停服摘取的唯一同步边界（移除 `@Synchronized` 异锁）：
+     * 1. 先在 `captureLock` 内核对当前会话身份；
+     * 2. 在锁外以局部变量创建 `ImageReader` 与 `VirtualDisplay`（避免 `createVirtualDisplay` 内同步触发 `onStop` 造成自锁）；
+     * 3. 回到 `captureLock` 复核会话仍未停止/未换代/仍是本投影后才发布共享字段；
+     * 4. 若创建期间收到撤销/急停/销毁或抛异常导致未发布，直接在 `finally` 中于锁外就地释放局部 `display` 与 `reader`，0 残留 0 泄漏。
+     */
     private fun createImageReaderAndDisplayLocked(
         projection: MediaProjection,
         width: Int,
         height: Int,
     ) {
         if (width <= 0 || height <= 0) throw IllegalArgumentException("invalid_stream_size")
-        if (sessionGuard.currentState() != ScreenVisionStreamSessionGuard.State.CALLBACK_REGISTERED) {
-            throw IllegalStateException("callback_not_registered")
-        }
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, IMAGE_READER_MAX_IMAGES)
-        try {
-            reader.setOnImageAvailableListener(onImageAvailableListener, streamHandler)
-            val display = projection.createVirtualDisplay(
-                VIRTUAL_DISPLAY_NAME,
-                width,
-                height,
-                densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
-                null,
-                streamHandler,
-            )
-            if (display == null) throw IllegalStateException("virtual_display_null")
-            imageReader = reader
-            virtualDisplay = display
-            captureContentWidth = width
-            captureContentHeight = height
-        } catch (t: Throwable) {
-            runCatching { reader.setOnImageAvailableListener(null, null) }
-            runCatching { reader.close() }
-            throw t
-        }
+        var expectedGuard: ScreenVisionStreamSessionGuard? = null
+        StreamSessionDisplayPublisher.createAndPublish(
+            lock = captureLock,
+            isEligibleBeforeCreate = {
+                val ok = !destroyed.get() &&
+                    mediaProjection === projection &&
+                    sessionGuard.currentState() == ScreenVisionStreamSessionGuard.State.CALLBACK_REGISTERED &&
+                    !sessionGuard.isTerminalStopped()
+                if (ok) {
+                    expectedGuard = sessionGuard
+                }
+                ok
+            },
+            createReader = {
+                ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, IMAGE_READER_MAX_IMAGES)
+            },
+            createDisplay = { reader ->
+                // 从注册回调开始的任何失败都必须由 publisher 的 finally 关闭 reader。
+                reader.setOnImageAvailableListener(onImageAvailableListener, streamHandler)
+                projection.createVirtualDisplay(
+                    VIRTUAL_DISPLAY_NAME,
+                    width,
+                    height,
+                    densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    reader.surface,
+                    null,
+                    streamHandler,
+                )
+            },
+            tryPublishLocked = { reader, display ->
+                val stillCurrent = !destroyed.get() &&
+                    expectedGuard != null &&
+                    sessionStartEmergencyGen == VisionStreamRuntimeRegistry.emergencyStopGeneration() &&
+                    sessionStartEgressEpoch == VisionStreamRuntimeRegistry.imageEgressEpoch() &&
+                    sessionGuard === expectedGuard &&
+                    mediaProjection === projection &&
+                    sessionGuard.currentState() == ScreenVisionStreamSessionGuard.State.CALLBACK_REGISTERED &&
+                    !sessionGuard.isTerminalStopped()
+                if (stillCurrent) {
+                    imageReader = reader
+                    virtualDisplay = display
+                    captureContentWidth = width
+                    captureContentHeight = height
+                }
+                stillCurrent
+            },
+            releaseReader = { reader ->
+                runCatching { reader.setOnImageAvailableListener(null, null) }
+                runCatching { reader.close() }
+            },
+            releaseDisplay = { display ->
+                runCatching { display.release() }
+            },
+        )
     }
 
     /** 120ms 合并防抖调度（最后一次尺寸生效，P3-13）。 */
     private fun scheduleResizeRebuild(width: Int, height: Int) {
-        val task = Runnable {
-            if (!destroyed.get() && !sessionGuard.isTerminalStopped()) {
-                rebuildCapturePipeline(width, height)
+        val owner = sessionGuard
+        val task = object : Runnable {
+            override fun run() {
+                synchronized(captureLock) {
+                    if (sessionGuard !== owner || pendingResizeRunnable !== this) return
+                    rebuildCapturePipeline(width, height)
+                }
             }
         }
         synchronized(captureLock) {
@@ -630,17 +799,12 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
                 if (sessionGuard.canDeliverFrames() && contentVisible) {
                     intakePaused.set(false)
                 }
-                VisionStreamRuntimeRegistry.publishStatus(
-                    message = runningStatusMessage(),
-                    running = isStreamSessionActive(),
-                    sessionActive = isProjectionSessionAlive(),
-                    intervalMs = streamIntervalMs,
-                )
+                publishCurrentStatus(if (contentVisible) runningStatusMessage() else HIDDEN_MESSAGE)
                 Log.i(TAG, "resize rebuild OK ${newWidth}x$newHeight seq=${resizeSuccessSeq.incrementAndGet()}")
             } catch (e: Exception) {
                 runCatching { newReader?.setOnImageAvailableListener(null, null) }
                 runCatching { newReader?.close() }
-                runCatching { oldReader?.close() }
+                // 旧 reader 仍归当前会话，统一由停流快照释放。
                 Log.w(TAG, "resize rebuild FAILED ${newWidth}x$newHeight (${e.javaClass.simpleName}) -> stopping stream")
                 stopStreamAndReleaseProjection("共享画面尺寸更新失败（${e.javaClass.simpleName}），已停止高速流")
             }
@@ -683,6 +847,7 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
     private fun onImageArrived(reader: ImageReader) {
         // 抓帧前即记录单调采集时间戳（必须在 acquireLatestImage 与任何像素采样之前）。
         val capturedAt = SystemClock.elapsedRealtime()
+        val epochBefore = metaClearEpoch.get()
         val image: Image = try {
             reader.acquireLatestImage()
         } catch (e: Exception) {
@@ -695,22 +860,23 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
             if (!CuaStreamPolicy.shouldAcceptStreamFrameAt(capturedAt, lastAcceptedFrameAtMs.get(), interval)) {
                 return
             }
-            val epochBefore = metaClearEpoch.get()
+            if (reader !== imageReader) return
             val dHash = computeLocalFrameDHash(image) ?: return
-            // 代次栅栏：采样期间发生 clear/暂停/resize/停流则丢弃本次元数据回写。
-            if (epochBefore != metaClearEpoch.get() || destroyed.get() || intakePaused.get()) return
-            val prevDHash = lastAcceptedDHash
-            if (prevDHash == null || prevDHash != dHash) {
-                lastVisualChangeAtElapsedMs = capturedAt
-                lastAcceptedDHash = dHash
+            // CPU 采样在锁外，校验和回写同一临界区，清帧/换代不能被旧帧回填。
+            synchronized(captureLock) {
+                if (epochBefore != metaClearEpoch.get() || reader !== imageReader || !isStreamSessionActive()) return
+                if (lastAcceptedDHash != dHash) {
+                    lastVisualChangeAtElapsedMs = capturedAt
+                    lastAcceptedDHash = dHash
+                }
+                lastAcceptedFrameAtMs.set(capturedAt)
+                latestLocalMeta = StreamFrameMeta(
+                    capturedAtElapsedMs = capturedAt,
+                    dHash = dHash,
+                    frameSeq = localFrameSeq.incrementAndGet(),
+                    lastVisualChangeAtElapsedMs = lastVisualChangeAtElapsedMs,
+                )
             }
-            lastAcceptedFrameAtMs.set(capturedAt)
-            latestLocalMeta = StreamFrameMeta(
-                capturedAtElapsedMs = capturedAt,
-                dHash = dHash,
-                frameSeq = localFrameSeq.incrementAndGet(),
-                lastVisualChangeAtElapsedMs = lastVisualChangeAtElapsedMs,
-            )
         } catch (e: Exception) {
             // 单帧异常不中断整个流：fail-closed 丢弃该帧，下一节流周期自动恢复。
         } finally {
@@ -748,10 +914,18 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
     )
 
     /**
-     * R3 P2-5：在锁内把当前会话的投影对象整体摘出并立即清空共享字段。
-     * 返回的局部快照只属于被摘出的旧会话；即使释放闭包晚于新会话启动才执行，也只会关旧对象、碰不到新会话资源。
+     * R3 P2-5 + R3-FINAL-P2-02：在 [captureLock] 内把当前会话的非空投影对象整体摘出并立即清空共享字段；
+     * 若指定了 [expectedGuard] 且当前会话已换代，返回 null 绝不误拆新会话；全部槽位为空时返回 null，天然按会话幂等。
      */
-    private fun detachProjectionObjectsLocked(): ProjectionObjects = synchronized(captureLock) {
+    private fun detachNonEmptyProjectionObjectsLocked(
+        expectedGuard: ScreenVisionStreamSessionGuard? = null,
+    ): ProjectionObjects? = synchronized(captureLock) {
+        if (expectedGuard != null && sessionGuard !== expectedGuard) {
+            return null
+        }
+        if (virtualDisplay == null && imageReader == null && mediaProjection == null && registeredCallback == null) {
+            return null
+        }
         val snapshot = ProjectionObjects(
             display = virtualDisplay,
             reader = imageReader,
@@ -778,45 +952,69 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
         }
     }
 
-    /** P2-4：同一服务实例收到新显式令牌前的完整旧会话清理（主线程同步执行，重置门卫与释放闸门以全新单次契约接管）。 */
+    /** P2-4 + R3-FINAL-P2-02：同一服务实例收到新显式令牌前的完整旧会话清理（统一在 captureLock 内换代与摘取，锁外释放旧快照）。 */
     private fun teardownOldSessionForRestart() {
-        cancelPendingResize()
+        val oldSnapshot = synchronized(captureLock) {
+            sessionGuard.stop()
+            cancelPendingResize()
+            intakePaused.set(true)
+            invalidateMetaLocked()
+            val detached = detachNonEmptyProjectionObjectsLocked()
+            VisionStreamRuntimeRegistry.unregister(sessionHandle, "旧高速画面流会话正在为新的显式授权让位")
+            sessionGuard = ScreenVisionStreamSessionGuard()
+            sessionHandle = handleFor(sessionGuard)
+            contentVisible = true
+            captureContentWidth = 0
+            captureContentHeight = 0
+            detached
+        }
         unregisterScreenOffReceiver()
-        intakePaused.set(true)
-        metaClearEpoch.incrementAndGet()
-        latestLocalMeta = null
-        lastAcceptedDHash = null
-        sessionGuard.stop()
-        VisionStreamRuntimeRegistry.unregister(this, "旧高速画面流会话正在为新的显式授权让位")
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        // 已在 onStartCommand 主线程：锁内摘出旧对象后只释放这份局部快照（R3 P2-5）。
-        releaseDetachedProjectionObjects(detachProjectionObjectsLocked())
-        androidTeardownDone.set(false)
-        sessionGuard = ScreenVisionStreamSessionGuard()
-        contentVisible = true
-        captureContentWidth = 0
-        captureContentHeight = 0
+        oldSnapshot?.let { releaseDetachedProjectionObjects(it) }
         Log.i(TAG, "old session fully released for explicit re-auth restart")
     }
 
-    private fun teardownResources(reason: String) {
-        cancelPendingResize()
-        unregisterScreenOffReceiver()
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        if (androidTeardownDone.compareAndSet(false, true)) {
-            // R3 P2-5：投递前先在锁内把旧对象摘到局部快照并清空共享字段，闭包只关这几个旧对象；
-            // 若主线程忙、重授权 onStartCommand 先建好新会话，旧闭包随后执行也只释放旧快照，不会误拆新流（假活流）。
-            val onMainThread = Looper.myLooper() == Looper.getMainLooper()
-            val mainHandler = if (onMainThread) null else Handler(Looper.getMainLooper())
-            DeferredReleaseScheduler.detachAndSchedule(
-                lock = captureLock,
-                detach = { detachProjectionObjectsLocked() },
-                release = { snapshot -> releaseDetachedProjectionObjects(snapshot) },
-                onCurrentThread = onMainThread,
-                post = mainHandler?.let { handler -> { runnable: () -> Unit -> handler.post(runnable) } },
-            )
+    private fun teardownResources(
+        reason: String,
+        expectedGuard: ScreenVisionStreamSessionGuard? = null,
+    ) {
+        val guard: ScreenVisionStreamSessionGuard
+        val startId: Int
+        val snapshot: ProjectionObjects?
+        synchronized(captureLock) {
+            guard = sessionGuard
+            if (expectedGuard != null && guard !== expectedGuard) return
+            guard.stop()
+            startId = latestStartId
+            MediaProjectionTokenHandoff.clearBefore(sessionStartOfferSeq + 1)
+            cancelPendingResize()
+            intakePaused.set(true)
+            invalidateMetaLocked()
+            snapshot = detachNonEmptyProjectionObjectsLocked(guard)
+            if (sessionStarting) {
+                sessionStarting = false
+                VisionStreamRuntimeRegistry.reportStartFailureIfCurrent(
+                    reason, sessionStartEmergencyGen, sessionStartEgressEpoch,
+                )
+            }
+            VisionStreamRuntimeRegistry.unregister(sessionHandle, reason)
         }
-        VisionStreamRuntimeRegistry.unregister(this, reason)
+        Log.i(TAG, "stopStreamAndReleaseProjection: $reason")
+        // 服务操作与 onStartCommand 在主线程串行。迟到的清理只释放原快照，
+        // 绝不撤掉新会话的通知、广播接收器或停止新 startId 对应的服务。
+        val finish = Runnable {
+            if (sessionGuard === guard) {
+                unregisterScreenOffReceiver()
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                if (!destroyed.get()) stopSelf(startId)
+            }
+            snapshot?.let { releaseDetachedProjectionObjects(it) }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            finish.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(finish)
+        }
     }
 
     private fun ensureNotificationChannel() {
@@ -899,6 +1097,7 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
         private const val CHANNEL_ID = "Channel_Screen_Vision_Stream"
         private const val REQUEST_CODE_OPEN_STREAM = 1006
         private const val REQUEST_CODE_STOP_STREAM = 1007
+        private const val HIDDEN_MESSAGE = "共享画面暂时不可见，已暂停本机取帧（共享会话仍在，可点「停止画面流」彻底结束）"
         private const val IMAGE_READER_MAX_IMAGES = 2
         private const val THREAD_NAME = "xiaod-vision-stream"
         private const val VIRTUAL_DISPLAY_NAME = "XiaoDVisionStream"
@@ -911,25 +1110,23 @@ class ScreenVisionStreamService : Service(), CuaStreamRuntimeHandle {
          * 用户在系统录屏弹窗同意后调用：授权 Intent 仅放进进程内单次交接盒，绝不写入启动 Intent extras。
          * 服务启动后仍须先 `startForeground` 成功才消费该令牌。
          */
-        fun startWithToken(context: Context, resultCode: Int, data: Intent, intervalMs: Long) {
-            val offerSeq = MediaProjectionTokenHandoff.offer(resultCode, data)
+        fun startWithToken(context: Context, resultCode: Int, data: Intent, intervalMs: Long): Boolean {
+            val entry = MediaProjectionTokenHandoff.offerEntry(resultCode, data)
             val serviceIntent = Intent(context, ScreenVisionStreamService::class.java).apply {
                 putExtra(
                     EXTRA_INTERVAL_MS,
                     CuaVisionStreamTuning.clampIntervalMs(intervalMs),
                 )
             }
-            try {
-                ContextCompat.startForegroundService(context, serviceIntent)
+            val failure = try {
+                // minSdk 29。Compat 包装会丢弃 ComponentName，无法区分未找到服务与已受理。
+                if (context.startForegroundService(serviceIntent) != null) return true
+                "系统未找到高速画面流前台服务，未启动本地变化检测"
             } catch (e: Exception) {
-                // R3 P2-4：启动失败只清本批次及更早的令牌，不误清并发签发的新授权令牌。
-                MediaProjectionTokenHandoff.clearBefore(offerSeq + 1)
-                VisionStreamRuntimeRegistry.publishStatus(
-                    message = "无法启动高速画面流前台服务（${e.javaClass.simpleName}），未启动本地变化检测",
-                    running = false,
-                    sessionActive = false,
-                )
+                "无法启动高速画面流前台服务（${e.javaClass.simpleName}），未启动本地变化检测"
             }
+            MediaProjectionTokenHandoff.reportDispatchFailure(entry, failure)
+            return false
         }
 
         /** 停止高速画面流服务并释放投影会话（不隐式置隐私阻断；置阻断请走 `blockImageEgressForUserRevocation`）。 */
