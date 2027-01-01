@@ -85,7 +85,7 @@
 - 部分仪器测试（Room 迁移 `1→4`、FGS 快关快开 20 次前台化等）当前仅完成编译验证，
   待用户授权真机后执行；
 - CUA 视觉/快脑能力当前仅提供配置、连通性测试与风险评估门禁，
-  尚未接入真实执行器进行外部 App 操作（详见 [PHASE3_HANDOFF_DSH.md](PHASE3_HANDOFF_DSH.md)）。
+  尚未接入真实执行器进行外部 App 操作（详见 [PHASE3_HANDOFF_DSH.md](../archive/PHASE3_HANDOFF_DSH.md)）。
 
 ---
 

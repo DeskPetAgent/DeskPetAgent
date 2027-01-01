@@ -1,5 +1,6 @@
 package com.xiaod.agent.core.cua
 
+import android.database.sqlite.SQLiteException
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -35,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -768,47 +770,40 @@ class PhaseCSupplementalInstrumentedTest {
     }
 
     /**
-     * R3 P2-3：模拟仓库层抛非取消异常（关闭内存库）→ resolveUncertainRecovery 必须保证 onResult 恰好回调一次且为 false。
+     * R3 P2-3：任务读取发生 SQL 异常时，核对回调必须恰好返回一次 false。
      */
     @Test
     fun r3ResolveUncertainRecoveryDeliversFalseExactlyOnceWhenRepositoryThrows() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val db = Room.inMemoryDatabaseBuilder(context, XiaoDDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        val swallow = kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
-        val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + swallow)
-        val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined + swallow)
+        val db = Room.inMemoryDatabaseBuilder(context, XiaoDDatabase::class.java).build()
+        val observers = SupervisorJob()
+        val repoScope = CoroutineScope(observers + Dispatchers.IO)
         try {
             val repo = TaskStateRepository(db, repoScope)
             repo.start()
             withTimeout(10_000L) { repo.awaitReady() }
-            val engine = buildEngineForR3(context, db, repo, engineScope)
-            // 关闭内存库使后续 resolveUncertainAction / logSystem 抛出非取消异常。
-            db.close()
+            observers.cancelAndJoin()
+            // 仅破坏隔离内存库的任务查询。关库会取消 Room 的协程，无法覆盖普通 SQL 异常。
+            db.openHelper.writableDatabase.execSQL("ALTER TABLE tasks RENAME TO unavailable_tasks")
+            val failure = runCatching { repo.getTask("TASK-R3-ERR") }.exceptionOrNull()
+            assertTrue("预期任务读取发生 SQL 异常，实际为 $failure", failure is SQLiteException)
 
-            val count = java.util.concurrent.atomic.AtomicInteger(0)
-            val values = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
-            engine.resolveUncertainRecovery(
-                taskId = "TASK-R3-ERR",
-                confirmationId = "CFM-R3-ERR",
-                verifiedSucceeded = true,
-                source = ActionSource.IN_APP,
-                onResult = { applied ->
-                    values.add(applied)
-                    count.incrementAndGet()
-                },
-            )
-            val deadline = System.currentTimeMillis() + 5_000L
-            while (count.get() == 0 && System.currentTimeMillis() < deadline) {
-                delay(20)
+            val values = mutableListOf<Boolean>()
+            withTimeout(10_000L) {
+                // 引擎属于当前作用域，直到其所有子任务结束才检查回调次数。
+                buildEngineForR3(context, db, repo, this).resolveUncertainRecovery(
+                    taskId = "TASK-R3-ERR",
+                    confirmationId = "CFM-R3-ERR",
+                    verifiedSucceeded = true,
+                    source = ActionSource.IN_APP,
+                    onResult = { values.add(it) },
+                )
             }
-            delay(200)
-            assertEquals("R3 P2-3：仓库异常时 onResult 必须恰好回调一次（防 submitting 永久锁死）", 1, count.get())
-            assertEquals(listOf(false), values.toList())
+            assertEquals("R3 P2-3：仓库异常时 onResult 必须恰好回调一次（防 submitting 永久锁死）", 1, values.size)
+            assertEquals(listOf(false), values)
         } finally {
-            engineScope.cancel()
-            closeInMemoryDb(db, repoScope)
+            observers.cancelAndJoin()
+            db.close()
         }
     }
 

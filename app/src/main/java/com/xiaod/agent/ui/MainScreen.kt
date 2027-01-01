@@ -21,11 +21,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.add
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -80,7 +78,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xiaod.agent.R
 import com.xiaod.agent.core.llm.LlmUsageRecord
@@ -97,11 +94,26 @@ import com.xiaod.agent.core.model.TimelineEvent
 import com.xiaod.agent.core.voice.VoiceCapability
 import com.xiaod.agent.core.voice.VoiceSnapshot
 import com.xiaod.agent.core.voice.VoiceWaveformBuffer
+import com.xiaod.agent.ui.chat.ChatInputBar
+import com.xiaod.agent.ui.chat.ChatMessageItem
+import com.xiaod.agent.ui.chat.CuaInlineModeStrip
+import com.xiaod.agent.ui.chat.InlineTaskProgressCard
+import com.xiaod.agent.ui.chat.InlineToolConfirmationCard
+import com.xiaod.agent.ui.chat.PermissionPromptStrip
+import com.xiaod.agent.ui.chat.TRUSTED_CUA_CONFIRMATION_TITLES
+import com.xiaod.agent.ui.chat.TopChatBar
+import com.xiaod.agent.ui.chat.WelcomeEmptyState
+import com.xiaod.agent.ui.sheets.ConversationSidebarContent
+import com.xiaod.agent.ui.sheets.InWindowDrawerOverlay
+import com.xiaod.agent.ui.sheets.LabDrawerContent
+import com.xiaod.agent.ui.sheets.PhoneControlDrawerContent
+import com.xiaod.agent.ui.sheets.SettingsDrawerContent
+import com.xiaod.agent.ui.sheets.SettingsSectionPage
+import com.xiaod.agent.ui.sheets.TimelineDrawerContent
+import com.xiaod.agent.ui.sheets.UsageDrawerContent
 import com.xiaod.agent.ui.theme.LocalXiaoDPalette
-import com.xiaod.agent.ui.theme.XiaoDHitTarget
 import com.xiaod.agent.ui.theme.XiaoDMotion
 import com.xiaod.agent.ui.theme.XiaoDSpace
-import com.xiaod.agent.ui.theme.XiaoDType
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -1286,72 +1298,6 @@ fun MainScreen(
                     }
                 },
             )
-        }
-    }
-}
-
-/**
- * 主对话极简手机操控态条（仅在实操模式或操控执行中出现）：
- * 中性黑白灰单行胶囊，不引入无限动画；点击右侧即可切换干跑/实操或一键急停。
- */
-@Composable
-private fun CuaInlineModeStrip(
-    state: CuaPhoneControlUiState,
-    onToggleMode: () -> Unit,
-    onStop: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val palette = LocalXiaoDPalette.current
-    val isLive = state.mode == com.xiaod.agent.core.cua.ExecutionMode.LIVE
-    val toggleEnabled = state.canSwitchMode && (isLive || state.canEnterLive)
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(18.dp),
-        color = palette.surfaceSoft,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = state.controlStripLabel,
-                style = XiaoDType.meta,
-                color = palette.textPrimary,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            TextButton(
-                onClick = onToggleMode,
-                enabled = toggleEnabled,
-                modifier = Modifier.defaultMinSize(minHeight = XiaoDHitTarget.standard),
-            ) {
-                Text(
-                    text = if (isLive) "切为干跑" else "切为实操",
-                    style = XiaoDType.meta,
-                    color = if (toggleEnabled) palette.textSecondary else palette.textMuted,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-            TextButton(
-                onClick = onStop,
-                modifier = Modifier.defaultMinSize(minHeight = XiaoDHitTarget.standard),
-            ) {
-                Text(
-                    text = "停止",
-                    style = XiaoDType.meta,
-                    color = palette.danger,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
         }
     }
 }

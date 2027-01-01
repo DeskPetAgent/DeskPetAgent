@@ -1,0 +1,163 @@
+{
+  "version": 1,
+  "maskToken": "[MASKED_SECRET]",
+  "abstainReasons": [
+    "masked_privacy", "target_missing", "ambiguous_target",
+    "payment_page", "login_required", "permission_dialog"
+  ],
+  "gatewayFailure": "vision_protocol_error",
+  "ril": [
+    {"line": "«tap#1»", "valid": true},
+    {"line": "«tap#99999»", "valid": true},
+    {"line": "«tap@0,1000»", "valid": true},
+    {"line": "«tap@1000,0»", "valid": true},
+    {"line": "«scroll!down,0.6»", "valid": true},
+    {"line": "«scroll!up,1.0»", "valid": true},
+    {"line": "«scroll!left,0.0001»", "valid": true},
+    {"line": "«scroll!right,0.5»", "valid": true},
+    {"line": "«back»", "valid": true},
+    {"line": "«handoff!masked_privacy»", "valid": true},
+    {"line": "«handoff!vision_protocol_error»", "valid": true},
+    {"line": "«tap#0»", "valid": false},
+    {"line": "«tap#100000»", "valid": false},
+    {"line": "«tap@-1,0»", "valid": false},
+    {"line": "«tap@0,1001»", "valid": false},
+    {"line": "«tap@0.5,1»", "valid": false},
+    {"line": "«tap@1,2,3»", "valid": false},
+    {"line": "«scroll!west,0.5»", "valid": false},
+    {"line": "«scroll!down,0»", "valid": false},
+    {"line": "«scroll!right,1.1»", "valid": false},
+    {"line": "«handoff!Bad-Reason»", "valid": false},
+    {"line": "«handoff!a12345678901234567890123456789012»", "valid": false},
+    {"line": "«back»\n«back»", "valid": false},
+    {"line": "«back«tap#2»»", "valid": false},
+    {"line": "«ta\u202ep#1»", "valid": false},
+    {"line": "«tap#1", "valid": false},
+    {"line": "«back» extra", "valid": false}
+  ],
+  "candidates": [
+    {"localId": 1, "source": "a11y", "nodeId": 42, "box": [100,200,300,400], "interactive": true, "masked": false},
+    {"localId": 2, "source": "ocr", "nodeId": null, "box": [700,600,801,701], "interactive": false, "masked": false},
+    {"localId": 3, "source": "a11y", "nodeId": 55, "box": [50,40,100,80], "interactive": true, "masked": true},
+    {"localId": 4, "source": "a11y", "nodeId": 56, "box": [500,500,600,600], "interactive": false, "masked": false}
+  ],
+  "compile": [
+    {"action": {"a":"id","id":1}, "ril": "«tap#42»"},
+    {"action": {"a":"id","id":2}, "ril": "«tap@750,650»"},
+    {"action": {"a":"id","id":3}, "ril": "«handoff!masked_privacy»"},
+    {"action": {"a":"id","id":4}, "error": "non_interactive_a11y_node:56"},
+    {"action": {"a":"id","id":99}, "error": "hallucinated_candidate_id:99"},
+    {"action": {"a":"id","id":1}, "masks": [[299,399,401,501]], "ril": "«handoff!masked_privacy»"},
+    {"action": {"a":"id","id":1}, "masks": [[300,200,400,400]], "ril": "«tap#42»"},
+    {"action": {"a":"id","id":2}, "masks": [[701,620,702,621]], "ril": "«handoff!masked_privacy»"},
+    {"action": {"a":"xy","p":[0,1000]}, "ril": "«tap@0,1000»"},
+    {"action": {"a":"xy","p":[200,300]}, "masks": [[100,200,200,300]], "ril": "«handoff!masked_privacy»"},
+    {"action": {"a":"xy","p":[201,300]}, "masks": [[100,200,200,300]], "ril": "«tap@201,300»"},
+    {"action": {"a":"xy","p":[1001,0]}, "error": "xy_out_of_range"},
+    {"action": {"a":"xy","p":[false,0]}, "error": "invalid_xy_pair"},
+    {"action": {"a":"scroll","d":"down","v":0.6}, "ril": "«scroll!down,0.6»"},
+    {"action": {"a":"back"}, "ril": "«back»"},
+    {"action": {"a":"check","s":"ok","id":0}, "error": "verify_mode_cannot_emit_ril"},
+    {"action": {"a":"abstain","why":"vision_protocol_error"}, "error": "invalid_abstain_reason"},
+    {"action": {"a":"abstain","why":"arbitrary"}, "error": "invalid_abstain_reason"}
+  ],
+  "windowRects": [
+    {"capturePx":[100,200,900,1800], "boxPx":[180,520,340,840], "box1000":[100,200,300,400]},
+    {"capturePx":[100,200,900,1800], "boxPx":[101,201,103,203], "box1000":[1,0,4,2]},
+    {"capturePx":[100,200,900,1800], "boxPx":[0,0,1080,2400], "box1000":[0,0,1000,1000]},
+    {"capturePx":[100,200,900,1800], "boxPx":[0,0,100,200], "box1000":null},
+    {"capturePx":[100,200,900,1800], "boxPx":[180,520,180,840], "box1000":null},
+    {"capturePx":[900,200,900,1800], "boxPx":[180,520,340,840], "box1000":null}
+  ],
+  "windowPoints": [
+    {"screenPx":[1080,2400], "capturePx":[0,0,1080,2400], "window1000":[500,1000], "screen1000":[500,1000]},
+    {"screenPx":[1080,2400], "capturePx":[100,200,900,1800], "window1000":[0,0], "screen1000":[93,83]},
+    {"screenPx":[1080,2400], "capturePx":[100,200,900,1800], "window1000":[200,300], "screen1000":[241,283]},
+    {"screenPx":[1080,2400], "capturePx":[100,200,900,1800], "window1000":[1000,1000], "screen1000":[833,750]},
+    {"screenPx":[800,1600], "capturePx":[10,20,410,820], "window1000":[0,0], "screen1000":[13,13]}
+  ],
+  "observationContext": {
+    "trusted": {
+      "requestId": "request-001", "runId": "run-001", "observationRev": 7,
+      "foregroundPackage": "org.example.editor", "windowId": 32, "hardStopGeneration": 1,
+      "egressEpoch": 3, "routingModeEpoch": 5, "explicitCaptureBoundsPx": [100,200,900,1800]
+    },
+    "mismatches": {
+      "requestId": "request-002", "runId": "run-002", "observationRev": 8,
+      "foregroundPackage": "org.example.other", "windowId": 33, "hardStopGeneration": 2,
+      "egressEpoch": 4, "routingModeEpoch": 6, "explicitCaptureBoundsPx": [101,200,901,1800]
+    },
+    "cases": [
+      {"name":"exact", "matches":true},
+      {"name":"late", "expired":true, "matches":false},
+      {"name":"revoked", "cancelled":true, "matches":false},
+      {"name":"missing-boundary", "drop":"explicitCaptureBoundsPx", "matches":false},
+      {"name":"wrong-epoch-type", "replace":{"hardStopGeneration":true}, "matches":false},
+      {"name":"revision-as-string", "replace":{"observationRev":"7"}, "matches":false},
+      {"name":"malformed-boundary", "replace":{"explicitCaptureBoundsPx":[100,200,900]}, "matches":false},
+      {"name":"pc-claims-authority", "replace":{"sourceLevel":"L1","windowId":31}, "matches":false}
+    ]
+  },
+  "gateway": {
+    "path": "/v1/chat/completions",
+    "prompt": "目标：点击「关闭」\n当前前台：pkg=org.example.editor | rev=7 | screen=1080x2400 | truncated=no | listed=1/1\n脱敏无障碍节点树：\n#42 [click] \"关闭\" id=close_btn [180,520,340,840]",
+    "cases": [
+      {
+        "name":"explicit-window",
+        "headers":[["X-XiaoD-Capture-Bounds","100,200,900,1800"],["X-XiaoD-Masked-Boxes","[]"],["X-XiaoD-Observation-Id","obs-007"],["X-XiaoD-Private-Only","1"]],
+        "action":{"a":"id","id":1}, "status":200, "ril":"«tap#42»",
+        "meta":{"observation_id":"obs-007","capture_bounds_inferred":false,"delivery_check":"passed"}
+      },
+      {
+        "name":"mask-in-screen-pixels",
+        "headers":[["X-XiaoD-Capture-Bounds","100,200,900,1800"],["X-XiaoD-Masked-Boxes","[[252,664,268,696]]"]],
+        "action":{"a":"xy","p":[200,300]}, "status":200, "ril":"«handoff!masked_privacy»",
+        "meta":{"rewrite":"masked_privacy","delivery_check":"skipped"}
+      },
+      {
+        "name":"missing-window-veto",
+        "headers":[], "action":{"a":"id","id":1}, "status":200, "ril":"«handoff!ambiguous_target»",
+        "meta":{"capture_bounds_inferred":true,"delivery_check":"vetoed"}
+      },
+      {
+        "name":"duplicate-capture",
+        "headers":[["X-XiaoD-Capture-Bounds","100,200,900,1800"],["X-XiaoD-Capture-Bounds","100,200,900,1800"]],
+        "status":200, "ril":"«handoff!vision_protocol_error»", "meta":{"local_stop":"invalid_observation_geometry"}
+      },
+      {
+        "name":"out-of-screen",
+        "headers":[["X-XiaoD-Capture-Bounds","100,200,1081,1800"]],
+        "status":200, "ril":"«handoff!vision_protocol_error»", "meta":{"local_stop":"invalid_observation_geometry"}
+      },
+      {
+        "name":"invalid-mask",
+        "headers":[["X-XiaoD-Masked-Boxes","[[true,20,100,200]]"]],
+        "status":200, "ril":"«handoff!vision_protocol_error»", "meta":{"local_stop":"invalid_observation_geometry"}
+      },
+      {
+        "name":"duplicate-masks",
+        "headers":[["X-XiaoD-Masked-Boxes","[]"],["X-XiaoD-Masked-Boxes","[]"]],
+        "status":200, "ril":"«handoff!vision_protocol_error»", "meta":{"local_stop":"invalid_observation_geometry"}
+      },
+      {
+        "name":"force-private",
+        "privateDefault":false, "headers":[["X-XiaoD-Private-Only","true"]], "action":{"a":"id","id":99},
+        "status":200, "ril":"«handoff!vision_protocol_error»", "meta":{"protocol_fallback_reason":"hallucinated_candidate_id"}
+      },
+      {
+        "name":"cannot-disable-private",
+        "privateDefault":true, "headers":[["X-XiaoD-Private-Only","0"]], "action":{"a":"id","id":99},
+        "status":200, "ril":"«handoff!vision_protocol_error»", "meta":{"protocol_fallback_reason":"hallucinated_candidate_id"}
+      },
+      {
+        "name":"non-private-error",
+        "privateDefault":false, "headers":[], "action":{"a":"id","id":99}, "status":422,
+        "detail":"vlm_protocol_rejected:hallucinated_candidate_id"
+      },
+      {
+        "name":"missing-bearer",
+        "authenticated":false, "headers":[], "status":401, "detail":"missing_bearer_token"
+      }
+    ]
+  }
+}

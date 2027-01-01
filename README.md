@@ -81,9 +81,9 @@ app/src/main/java/com/xiaod/agent/
 - [AGENTS.md](AGENTS.md) —— 协作约束与核心产品/安全红线
 - [PLAN.md](PLAN.md) —— 四位一体总体产品规划与架构边界
 - [TASKS.md](TASKS.md) —— 各阶段目标与验证记录
-- [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md) —— UI V2.1 极简中性灰阶与纯线条品牌规范
-- [KNOWN_ISSUES.md](KNOWN_ISSUES.md) —— 已知技术债与待验证项
-- [CODE_AUDIT_STANDARD.md](CODE_AUDIT_STANDARD.md) —— 端侧语音、安全与真机走查标准
+- [DESIGN_SYSTEM.md](docs/standards/DESIGN_SYSTEM.md) —— UI V2.1 极简中性灰阶与纯线条品牌规范
+- [KNOWN_ISSUES.md](docs/standards/KNOWN_ISSUES.md) —— 已知技术债与待验证项
+- [CODE_AUDIT_STANDARD.md](docs/standards/CODE_AUDIT_STANDARD.md) —— 端侧语音、安全与真机走查标准
 
 ---
 

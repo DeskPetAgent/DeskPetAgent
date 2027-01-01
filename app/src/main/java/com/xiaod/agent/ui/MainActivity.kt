@@ -328,7 +328,7 @@ class MainActivity : ComponentActivity() {
                                 if (!applied) {
                                     runOnUiThread {
                                         cardSubmitResetNonce.intValue += 1
-                                        toast("本次核对未生效：卡片或任务状态可能已变化，未执行任何动作；可重试或点「中止并取消」结束核对")
+                                        toast("未能确认本次核对结果。请先查看任务与执行记录，避免重复操作。")
                                     }
                                 }
                             },
@@ -1028,7 +1028,7 @@ class MainActivity : ComponentActivity() {
                 if (!applied) {
                     runOnUiThread {
                         cardSubmitResetNonce.intValue += 1
-                        toast("本次操作未生效：卡片或任务状态可能已变化，未执行任何动作；可重试或点「取消任务」")
+                        toast("未能确认本次提交结果。请先查看任务与执行记录，避免重复操作。")
                     }
                 }
             },

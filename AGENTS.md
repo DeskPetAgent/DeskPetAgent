@@ -6,10 +6,10 @@
 
 - [PLAN.md](PLAN.md)：已确认的总体产品方向、架构边界（含 UI V2.1、Dots 四支柱 VPS 伴生架构、Skydive CUA、视频伴看）。
 - [TASKS.md](TASKS.md)：各阶段落地状态、验证指纹与验收通过条件。
-- [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md)：UI V2.1 视觉规范、方案 D（灵动微倾滴）纯线条矢量资产与原生澎湃超级岛双轨规范。
-- [KNOWN_ISSUES.md](KNOWN_ISSUES.md)：已知技术债、待审计项与真机验证缺口。
-- [PHASE3_HANDOFF_DSH.md](PHASE3_HANDOFF_DSH.md)：方向三手机版 Skydive（混合 CUA）交接与分步实施约束。
-- [CODE_AUDIT_STANDARD.md](CODE_AUDIT_STANDARD.md)：端侧语音、安全与真机走查（S1–S8）验收标准。
+- [DESIGN_SYSTEM.md](docs/standards/DESIGN_SYSTEM.md)：UI V2.1 视觉规范、方案 D（灵动微倾滴）纯线条矢量资产与原生澎湃超级岛双轨规范。
+- [KNOWN_ISSUES.md](docs/standards/KNOWN_ISSUES.md)：已知技术债、待审计项与真机验证缺口。
+- [PHASE3_HANDOFF_DSH.md](docs/archive/PHASE3_HANDOFF_DSH.md)：方向三手机版 Skydive（混合 CUA）交接与分步实施约束。
+- [CODE_AUDIT_STANDARD.md](docs/standards/CODE_AUDIT_STANDARD.md)：端侧语音、安全与真机走查（S1–S8）验收标准。
 
 ## 已确认的产品边界与工程红线（变更须经用户明确拍板）
 
@@ -27,5 +27,5 @@
    - 公网通信仅允许 `https://` / `wss://` 或 Tailscale 私有组网，配对 Token 与 API Key 仅存内存草稿（严禁入 `rememberSaveable`）并通过 `SecureKeyStore` 独立槽位加密保存。
 5. **数据持久化与仓库纪律**：
    - Room 数据库当前为 `version = 4`（`app/schemas/.../4.json`）；确需变更表结构须提前报批并配套 `Migration` + schema 导出 + 迁移仪器测试。
-   - 严格工作在 `D:\gemini\DeskPetAgent` 内，不触碰外层目录；未经用户明确授权不执行 `git commit`，提交时按白名单 stage，严禁 `git add .` 误提交根目录 7 项非跟踪文档（`.github/`、`AUDIT_*.md`、`LICENSE`、`README.md`、`UI_POLISH_PLAN.md`）。
+   - 严格工作在 `<REPO_ROOT>` 内，不触碰外层目录；未经用户明确授权不执行 `git commit`，提交时按白名单 stage，严禁 `git add .` 误提交根目录 7 项非跟踪文档（`.github/`、`AUDIT_*.md`、`LICENSE`、`README.md`、`UI_POLISH_PLAN.md`）。
    - 手机操控优先以「打开指定 App → 微信复述确认后发送 → 东方财富只读读取盈亏 → 购物到付款页交还用户」顺序推进；实时视频伴看作为附带能力在主线稳定后推进。

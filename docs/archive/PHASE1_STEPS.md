@@ -1,6 +1,6 @@
 # 方向一 · Agent 框架（含通知栏与完美超级岛基线）分步施工计划
 
-> 本计划用于将 [PLAN.md](PLAN.md) 与 [TASKS.md](TASKS.md) 中的「方向一 · Agent 框架」拆解为给 DSH 逐步执行的工程小步。每完成一小步，先由 Antigravity 做代码审查、编译和 Xiaomi 18 Pro 真机验收，通过后再推进下一步；方向一全部完成后统一提交 Codex 审计。
+> 本计划用于将 [PLAN.md](../../PLAN.md) 与 [TASKS.md](../../TASKS.md) 中的「方向一 · Agent 框架」拆解为给 DSH 逐步执行的工程小步。每完成一小步，先由 Antigravity 做代码审查、编译和 Xiaomi 18 Pro 真机验收，通过后再推进下一步；方向一全部完成后统一提交 Codex 审计。
 
 ---
 
@@ -16,7 +16,7 @@
 ---
 
 ## Step 1：工程骨架 + 视觉主题接入 + 通知栏 & 小 D 完美超级岛原型（✅ 已验收通过）
-**目标**：先把原生 Android 工程跑通编译装机，接入 [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md) 视觉规范，并在真机上直接看到、摸到「标准通知栏 + 小 D 超级岛」的完整联动效果（先用调试按钮模拟状态切换验证手感和外观）。
+**目标**：先把原生 Android 工程跑通编译装机，接入 [DESIGN_SYSTEM.md](../standards/DESIGN_SYSTEM.md) 视觉规范，并在真机上直接看到、摸到「标准通知栏 + 小 D 超级岛」的完整联动效果（先用调试按钮模拟状态切换验证手感和外观）。
 
 **交付内容（已完成并真机验收）**：
 1. 初始化干净的 Kotlin + Jetpack Compose 单模块 Android 工程（`com.xiaod.agent`），配置好 Gradle `9.3.1` + AGP `9.1.0` + `compileSdk 36`。
@@ -31,7 +31,7 @@
 ---
 
 ## Step 2：Agent 核心状态机 + 持久化 + 模拟闭环 + 幂等防重护栏（已实现，待真机验收）
-**目标**：按 [TASKS.md](TASKS.md) 方向一要求，做出不依赖外部大模型服务商的完整模拟 Agent 任务闭环。
+**目标**：按 [TASKS.md](../../TASKS.md) 方向一要求，做出不依赖外部大模型服务商的完整模拟 Agent 任务闭环。
 
 **交付内容**：
 1. 严谨的 Agent 任务状态机与领域模型（`TaskRecord` / `TaskStep` / `ConfirmationRequest` / `TaskEvent`）：
@@ -71,7 +71,7 @@
 ---
 
 ## Step 4：方向一全量回归与 Codex 阶段审计包整理（✅ 已完成，待 Codex 审计）
-**目标**：补全自动化测试与边缘异常检查（无 Key、断网、额度不足、切出撤权等），在真机完整走通 [TASKS.md](TASKS.md) 方向一全部条件并整理审计报告，提交 Codex 验收。
+**目标**：补全自动化测试与边缘异常检查（无 Key、断网、额度不足、切出撤权等），在真机完整走通 [TASKS.md](../../TASKS.md) 方向一全部条件并整理审计报告，提交 Codex 验收。
 
 **已完成结果（2026-12-05 · 小米 18 Pro `<DEVICE_SERIAL>`）**：
 - 补全 `DeepSeekClientTest` 无 Key 拦截（401 且不发网络请求）、`402` 余额不足、`429` 限流与 `SocketTimeoutException` 超时保护单测，总单测达到 **35/35 通过**，`lintDebug` **0 error（35 warning）**；

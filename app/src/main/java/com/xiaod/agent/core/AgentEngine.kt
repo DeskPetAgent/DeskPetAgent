@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -877,6 +878,8 @@ class AgentEngine(
                 }
                 deliverResult(appliedResult)
             } catch (ce: kotlinx.coroutines.CancellationException) {
+                // Room 等依赖可独立取消。仅当本次提交协程仍存活时通知 UI 收口，不重跑核对。
+                if (isActive) deliverResult(appliedResult)
                 throw ce
             } catch (t: Throwable) {
                 deliverResult(false)
@@ -930,6 +933,7 @@ class AgentEngine(
                 try {
                     repository.logSystem("安全拦截：确认动作仅支持手动点击，已拒绝来自${source.label}的自动确认")
                 } catch (ce: kotlinx.coroutines.CancellationException) {
+                    if (isActive) onResult?.invoke(false)
                     throw ce
                 } catch (_: Exception) {
                     android.util.Log.w("XiaoDAgent", "Failed to record rejected non-manual confirmation")
@@ -1105,6 +1109,8 @@ class AgentEngine(
                 }
                 deliverResult(appliedResult)
             } catch (ce: kotlinx.coroutines.CancellationException) {
+                // 依赖取消也要复位尚待处理的确认卡，已知生效的操作不得回报为失败。
+                if (isActive) deliverResult(appliedResult)
                 throw ce
             } catch (t: Throwable) {
                 deliverResult(false)

@@ -115,7 +115,7 @@ app/src/main/java/com/xiaod/agent/core/cua/
 ### Step 3.2：无障碍服务 + 打开 App + 东方财富只读查询 + Dry-Run 真机验收
 1. 注册 `XiaoDAccessibilityService`（`AndroidManifest.xml` + `res/xml/xiaod_accessibility_config.xml`），在设置页权限区增加「无障碍服务权限」状态行与小米 HyperOS **Android 13+「应用信息 → 允许受限设置」**引导提示；
 2. 接入 `AppLauncherTool` 与 `GuideOverlayRenderer`（`TYPE_ACCESSIBILITY_OVERLAY`），在侧栏「空间与工具」新增「手机操控（干跑 / 实操）」状态入口（复用 Muse 风格侧栏）；
-3. 小米 18 Pro 真机实测验收 [TASKS.md](file:///d:/gemini/DeskPetAgent/TASKS.md) 方向三场景：
+3. 小米 18 Pro 真机实测验收 [TASKS.md](../../TASKS.md) 方向三场景：
    - 明确说「打开美团」或「打开京东」准确直达指定 App；
    - 任务中途需切换至未点名 App 时，先挂起确认卡征求手动同意后再跳转；
    - 东方财富实测：只读观察当前页面、步进导航并按页面原样读出今日持仓盈亏与口径；遇未登录/切页/读不清时如实说明并交还操作（严禁编造数字）。
